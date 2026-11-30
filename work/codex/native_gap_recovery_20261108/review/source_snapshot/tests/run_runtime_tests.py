@@ -1,0 +1,1795 @@
+"""Regression checks for the hwrt runtime. Requires build/runtime (and Codex's audit for the BFBR test).
+
+The runtime reads the original encrypted Data/ directly; no prepared assets are needed.
+Usage: python src/tests/run_runtime_tests.py   (HWRT_EXE overrides build/runtime/Release/hwrt.exe)
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+EXE = Path(os.environ.get("HWRT_EXE", ROOT / "build/runtime/Release/hwrt.exe"))
+DATA = ROOT / "Data"
+AUDIT = ROOT / "work/codex/planning/bfbr_audit.json"
+CLEAR = (92, 140, 199)  # 0.36, 0.55, 0.78 clear colour
+
+
+def run(*args):
+    return subprocess.run([str(EXE), *map(str, args)], capture_output=True, text=True, timeout=900)
+
+
+def _damage_tables():
+    """PlayerDamageParam grids decoded independently of the runtime (bfbr_decode.py), for expected values."""
+    sys.path.insert(0, str(ROOT))
+    from bfbr_decode import decode_bfbr, strict_json
+    d = json.loads(strict_json(decode_bfbr((DATA / "json/player/PlayerDamageParam.json").read_bytes())))
+    d = d["JsonPlayerParam"]["damageParam_"]["data"]
+
+    def grid(row_key, col_key, value_key):
+        rows = [d[f"{row_key}{i}"] for i in range(5)]
+        cols = [d[f"{col_key}{i}"] for i in range(5)]
+        v = [[d[f"{value_key}{i}{j}"] for j in range(5)] for i in range(5)]
+
+        def at(row, col):
+            def locate(axis, x):
+                x = min(max(x, axis[0]), axis[4])
+                i = 0
+                while i < 3 and x > axis[i + 1]:
+                    i += 1
+                span = axis[i + 1] - axis[i]
+                return i, (x - axis[i]) / span if span > 0 else 0
+            r, tr = locate(rows, row)
+            c, tc = locate(cols, col)
+            a = v[r][c] + (v[r][c + 1] - v[r][c]) * tc
+            b = v[r + 1][c] + (v[r + 1][c + 1] - v[r + 1][c]) * tc
+            return a + (b - a) * tr
+        return at
+
+    return grid("DamageDefenseLvl_", "DamageAttackLvl_", "DamagePower_"), grid("GuardLvl_", "GuardBaseDamageLvl_",
+                                                                               "GuardDamageCoef_")
+
+
+_TABLES = None
+
+
+def damage_power(attack, defense):
+    """DamagePower(attack level, defence level), bilinear like CombatTables::Grid::At."""
+    global _TABLES
+    _TABLES = _TABLES or _damage_tables()
+    return _TABLES[0](defense, attack)
+
+
+def guard_coef(guard, base_damage):
+    global _TABLES
+    _TABLES = _TABLES or _damage_tables()
+    return _TABLES[1](guard, base_damage)
+
+
+# Starter equipment levels (ItemSetting initialEquipment_ -> ItemSeedParam): job Lvl1 levels + items. INFERRED sum.
+# Warrior EquipmentSet01: Practice Sword attack +50, armour defense +70 / magic defense +70, Practice Shield guard +50.
+WARRIOR_ATTACK, WARRIOR_DEFENSE, WARRIOR_GUARD = 100 + 50, 100 + 70, 100 + 50
+
+
+def shot(*args, size="320x240"):
+    from PIL import Image
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "shot.bmp"
+        r = run(*args, "--size", size, "--screenshot", out)
+        assert r.returncode == 0, r.stdout + r.stderr
+        im = Image.open(out).convert("RGB")
+        im.load()
+    raw = im.tobytes()
+    return r.stdout, [tuple(raw[i:i + 3]) for i in range(0, len(raw), 3)]
+
+
+def covered(pixels):
+    return [p for p in pixels if max(abs(a - b) for a, b in zip(p, CLEAR)) > 8]
+
+
+def test_corpus_parses_from_data():
+    r = run("--check", DATA)
+    m = re.search(r"bres=(\d+) models=(\d+) triangles=(\d+) textures=(\d+) collision=(\d+)/(\d+) "
+                  r"navmesh=(\d+)/(\d+) failures=(\d+)", r.stdout)
+    assert r.returncode == 0 and m, r.stdout + r.stderr
+    assert tuple(map(int, m.groups())) == (539, 2842, 14076692, 10076, 288, 4059463, 56, 204812, 0), m.group(0)
+
+
+def test_bfbr_decoder_matches_audit():
+    audit = {f["path"]: f for f in json.loads(AUDIT.read_text(encoding="utf-8"))["files"]}
+    r = run("--bfbr-hashes", DATA)
+    assert r.returncode == 0, r.stderr
+    got = {}
+    for line in r.stdout.splitlines():
+        path, digest, recovered = line.split()
+        got["Data/" + path] = (digest, recovered == "1")
+    assert set(got) == set(audit), "file sets differ"
+    for path, f in audit.items():
+        assert got[path][0] == f["decoded_sha256"], path
+        assert got[path][1] == (f["decode_status"] != "strict"), path
+
+
+def test_bfbr_rejects_tampering():
+    src = DATA / "json/gimmick/GimmickModelParam.json"
+    with tempfile.TemporaryDirectory() as tmp:
+        bad = Path(tmp) / "bad.json"
+        data = bytearray(src.read_bytes())
+        data[40] ^= 1  # flips one ciphertext bit
+        bad.write_bytes(bytes(data))
+        shutil.copy(src, Path(tmp) / "good.json")
+        r = run("--bfbr-hashes", tmp)
+    assert r.returncode == 1 and "bad.json" in r.stderr and "good.json" in r.stdout, r.stdout + r.stderr
+
+
+def test_render_textured_gimmick():
+    out, px = shot(DATA / "gimmick/gcra01.bres")
+    assert "gcra01.rrm: 60 vertices, 24 triangles" in out, out
+    cov = covered(px)
+    assert 0.05 < len(cov) / len(px) < 0.6
+    assert sum(1 for r_, g, b in cov if r_ > 120 and g < 80 and b < 80) > 200  # red cracker texture
+
+
+def test_skeletal_animation_changes_pose():
+    base = (DATA / "character/mini/tbod.bres", "--yaw", "200", "--pitch", "10")
+    out, bind = shot(*base)
+    anim = ("--anim", DATA / "motion/tplayer.bres", "--clip", "Eng00BombSet.rra")
+    out0, f0 = shot(*base, *anim, "--frame", "0")
+    out50, f50 = shot(*base, *anim, "--frame", "50")
+    assert "16/16 tracks bound" in out0, out0
+    differs = lambda a, b: sum(1 for p, q in zip(a, b) if p != q)
+    assert differs(bind, f0) > 2000 and differs(f0, f50) > 2000
+    assert len(covered(f50)) > 1000
+
+
+def test_loading_screen_localized():
+    out, px = shot("--ui", "loading", "--lang", "jp", "--tip", "TXTIP00017", size="640x360")
+    assert "language jp" in out and "79 tips" in out, out
+    yellow = sum(1 for r_, g, b in px if r_ > 200 and g > 160 and b < 110)  # "Loading" label
+    assert yellow > 60, yellow
+
+
+def test_stage_scene():
+    out, px = shot(DATA / "stage/mini/sligB.bres", "--stage", "--pitch", "28", "--zoom", "0.2")
+    assert "added sligBstageobj.rrm: 97409 vertices" in out and "added 00_sky.rrm" in out, out
+    assert len(set(px)) > 2000  # textured terrain, props and sky, not a flat clear
+
+
+SLIGB = DATA / "stage/mini/sligB.bres"
+
+
+def test_play_starts_in_castle_and_walks():
+    out, px = shot(SLIGB, "--play", "--countdown", "0", "--simulate", "2", "--navpath", "9000,3000")
+    spawn = re.search(r"spawn \((-?\d+), (-?\d+), (-?\d+)\) at gcmoB_001", out)
+    after = re.search(r"after 2.0s: \((-?\d+), (-?\d+), (-?\d+)\) (\w+)", out)
+    path = re.search(r"navpath: (\d+) nodes", out)
+    assert spawn and after and path, out
+    sx, sy, sz = map(int, spawn.groups())
+    # The tutorial's scr_PlayerSetForceRespawnPosition(16230, 100, -4022) inside the White castle.
+    assert abs(sx - 16230) < 30 and sy == 100 and abs(sz + 4022) < 30, out
+    ax, ay, az = map(int, after.groups()[:3])
+    assert after.group(4) == "ground" and ((ax - sx) ** 2 + (az - sz) ** 2) ** 0.5 > 300, out
+    assert int(path.group(1)) > 10 and len(set(px)) > 2000, out
+    assert "respawn options: castle\n" in out, out  # all towers start neutral on sligB
+
+
+def test_respawn_at_owned_tower_after_timer():
+    out, _ = shot(SLIGB, "--play", "--countdown", "0", "--own-tower", "2", "--test-respawn", "1")
+    m = re.search(r"respawned after ([\d.]+)s at \((-?\d+), (-?\d+), (-?\d+)\)", out)
+    assert m and "respawn options: castle tower2" in out, out
+    t, x, y, z = float(m.group(1)), *map(int, m.groups()[1:])
+    assert 6.9 < t < 7.5, out  # seedSetting_ SinglePlay NormalRebirthTime 7 s (Mode_Wars)
+    assert abs(((x - 256) ** 2 + (z + 1417) ** 2) ** 0.5 - 400) < 5, out  # beside tower 2 (gfmo_002)
+
+
+def test_tower_build_with_gimmick_key():
+    # No opponent: at the x100 run speed the bot reaches tower 1 and its hits interrupt building (separate rule).
+    out, _ = shot(SLIGB, "--play", "--countdown", "0", "--opponents", "0", "--test-build", "1")
+    assert "tower 1 is now White" in out and "respawn options: castle tower1" in out, out
+    held = float(re.search(r"held gimmick ([\d.]+)s", out).group(1))
+    # GimmickModelParam prototypes_ FieldMonument buildPoint_ 1000 (buildTime_ 1) at warrior ConstructSpeed 100.
+    assert 9.8 < held < 10.4, out
+
+
+def test_start_barriers_and_stairs():
+    # The gimmick_keep_out barriers block the stair tops until the match starts; then the stairs climb to y=700.
+    def walk(countdown):
+        out, _ = shot(SLIGB, "--play", "--countdown", countdown, "--walk-to", "16140,700,-5727")
+        m = re.search(r"walk-to: reached (\d+)/(\d+) waypoints in ([\d.]+)s, at \((-?\d+), (-?\d+), (-?\d+)\)", out)
+        assert m and "6 start barriers" in out, out
+        return float(m.group(3)), int(m.group(5)), m.group(1) == m.group(2)
+    t_open, y_open, done_open = walk("0")
+    t_held, y_held, done_held = walk("60")
+    assert done_open and y_open == 700 and t_open < 15, (t_open, y_open)
+    assert done_held and t_held > 55, t_held  # held until the countdown removed the barriers
+
+
+def test_stage_gimmicks_and_gate_opens():
+    # All sligB placements with models are drawn; the White gate lifts for the White player who walks out.
+    out, px = shot(SLIGB, "--play", "--countdown", "0", "--yaw", "66.6", "--simulate", "7")
+    assert "75 stage gimmicks drawn, 60 with collision, 14 built by the stage script, 2 gates, 0 untextured" in out, out
+    m = re.search(r"after 7.0s: \((-?\d+), (-?\d+), (-?\d+)\) ground", out)
+    assert m and int(m.group(1)) < 14000, out  # outside the White gate (ggat01_002 at x 14367)
+
+
+HIT = re.compile(r"hit: (\S+) (\S+) (\S+) -> (\S+) ([\d.]+) damage \((front|back)(, guarded)?\), hp ([\d.]+)/(\d+)")
+
+
+def test_attack_combo_defeats_opponent():
+    # Left-click chain attack1..attack6 (H_attack_07/08 do not exist) against a standing Black warrior.
+    # Warrior Lvl1 + starter items vs the same: PlayerDamageParam DamagePower(attack 150, defense 170) = 9.39 x
+    # damageRate_ (H_attack_01 1.0, _02 0.7, ...).
+    out, px = shot(SLIGB, "--play", "--countdown", "0", "--opponent-near", "250", "--passive-opponents",
+                   "--test-attack", "30")
+    hits = HIT.findall(out)
+    assert hits and "was defeated by Player" in out, out
+    rates = {"attack1": 1.0, "attack2": 0.7, "attack3": 0.8, "attack4": 1.0, "attack5": 0.8, "attack6": 1.1}
+    for who, action, hit, target, dmg, side, guarded, hp, hpmax in hits:
+        assert who == "Player" and side == "front" and not guarded and hpmax == "80", out
+        base = damage_power(WARRIOR_ATTACK, WARRIOR_DEFENSE)
+        assert hit == "H_attack_0" + action[-1] and abs(float(dmg) - base * rates[action]) < 0.02, (action, dmg)
+    assert [h[1] for h in hits[:6]] == list(rates), [h[1] for h in hits]  # one full chain before restarting
+    back = float(re.search(r"opponent back after ([\d.]+)s", out).group(1))
+    # The original versus mission (cam_WARS_Forest CM:mission00.nut) calls
+    # scr_SetRebirthTime(SCR_REBIRTH_TARGET_BLACK, SCR_REBIRTH_TYPE_SPECIAL, 26): the Black bot returns after 26 s.
+    assert 25.5 < back < 26.5 and re.search(r"\S+ respawned at gcmo", out), out
+    assert "mission running=0 result=- kills W1 B0 rebirth W7 B26" in out, out
+    cues = int(re.search(r"(\d+) sound cues requested", out).group(1))
+    assert cues >= 14, cues  # BGM10001 + a PlayGameAttackSe per swing + die sounds (action script events)
+
+
+def test_guard_reduces_frontal_damage():
+    # The bot attacks the player; a held guard (Space, HitState GUARD) scales a front hit by
+    # GuardDamageCoef(GuardLvl 150, 9.39) = 0.301 -> 2.83; unguarded attack1 hits do 9.39 (levels with starter items).
+    guard, _ = shot(SLIGB, "--play", "--countdown", "0", "--opponent-near", "250", "--test-guard", "6")
+    idle, _ = shot(SLIGB, "--play", "--countdown", "0", "--opponent-near", "250", "--test-idle", "6")
+    g = [h for h in HIT.findall(guard) if h[3] == "Player"]
+    i = [h for h in HIT.findall(idle) if h[3] == "Player"]
+    assert g and all(h[6] for h in g), guard
+    base = damage_power(WARRIOR_ATTACK, WARRIOR_DEFENSE)
+    guarded = base * guard_coef(WARRIOR_GUARD, base)
+    assert any(h[1] == "attack1" and abs(float(h[4]) - guarded) < 0.03 for h in g), (guarded, g)
+    assert i and not any(h[6] for h in i) and any(h[1] == "attack1" and abs(float(h[4]) - base) < 0.02 for h in i), i
+    hp = lambda out: float(re.search(r"test-defend: player hp [\d.]+ -> ([\d.]+)", out).group(1))
+    assert hp(guard) > hp(idle) + 15, (hp(guard), hp(idle))
+
+
+def test_back_attacks_defeat_player_then_respawn_menu():
+    # From behind, damage doubles (PlayerBasicParam backAttackCoef_ 2); 80 HP falls and the respawn menu appears.
+    out, px = shot(SLIGB, "--play", "--countdown", "0", "--opponent-near", "-250", "--test-idle", "20",
+                   size="640x360")
+    hits = [h for h in HIT.findall(out) if h[3] == "Player"]
+    assert hits and all(h[5] == "back" for h in hits), out
+    back = 2 * damage_power(WARRIOR_ATTACK, WARRIOR_DEFENSE)
+    assert any(h[1] == "attack1" and abs(float(h[4]) - back) < 0.03 for h in hits), (back, hits)
+    assert "Player was defeated by" in out and re.search(r"Player \(White\) (dying|dead) Lv\d hp 0\.0", out), out
+    yellow = sum(1 for r_, g, b in px if r_ > 200 and g > 160 and b < 110)  # respawn menu highlight
+    assert yellow > 30, yellow
+
+
+def test_castle_monument_falls_to_victory():
+    # Castle durability = prototypes_ CastleMonument buildPoint_ 2700; a hit does GimmickAttackLvl x gimmickDamageRate_
+    # x CastleDamageRate (warrior Lvl5: 200 x 1.1 = 220 for H_attack_01). Destroying it ends the match.
+    out, px = shot(SLIGB, "--play", "--countdown", "0", "--opponents", "0", "--level", "5", "--test-siege", "castle",
+                   size="640x360")
+    first = re.search(r"gimmick hit: Player H_attack_01 -> castle gcmoA_001 ([\d.]+) damage, hp (\d+)/2700", out)
+    assert first and abs(float(first.group(1)) - 220) < 0.1, out
+    assert "game set: White wins" in out and "test-siege: castle fell" in out, out
+    # MESSAGE_GAME_SET_WIN_WHITE reaches the mission script's own callback (miscb_GameSetWinWhite).
+    assert "script> Game Set Win White!" in out and "mission running=0 result=clear" in out, out
+    yellow = sum(1 for r_, g, b in px if r_ > 200 and g > 160 and b < 110)  # VICTORY banner
+    assert yellow > 30, yellow
+
+
+def test_six_classes_load_from_data():
+    # PlayerJobParam classes with ItemSetting initialEquipment_ (first set whose items exist in 1.70), stats and
+    # player_<class>.json actions. Expected sets/HP/items are read from the data tables by hand.
+    want = {
+        "warrior": ("EquipmentSet01", "weapon cwea000, shield cshi060", 80),
+        "berserker": ("EquipmentSet07", "weapon cwea000, shield cwea000", 60),
+        "mage": ("EquipmentSet25", "weapon cwea420, shield none", 60),
+        "cleric": ("EquipmentSet17", "weapon cwea291, shield cshi060", 65),
+        "engineer": ("EquipmentSet23", "weapon cwea291, shield cshi060", 60),
+        "sylph": ("EquipmentSet31", "weapon cwea420, shield none", 60),
+    }
+    for cls, (eqset, items, hp) in want.items():
+        out, px = shot(SLIGB, "--play", "--countdown", "0", "--opponents", "0", "--class", cls, size="160x120")
+        assert f"{cls} equipment from ItemSetting {eqset}" in out, (cls, out[-2000:])
+        assert re.search(rf"White {cls} \(Player\) profile .*{items}, HP {hp}\b", out), (cls, out[-2000:])
+        assert len(covered(px)) > 1000, cls
+
+
+def test_berserker_chain_uses_its_hit_table():
+    out, _ = shot(SLIGB, "--play", "--countdown", "0", "--class", "berserker", "--opponent-near", "250",
+                  "--passive-opponents", "--test-attack", "30")
+    hits = HIT.findall(out)
+    assert hits and "was defeated by Player" in out, out[-2000:]
+    # attackN opens H_Battack_0N with its weapon side(s); attacks 5 and 6 open both L and R volumes at once, and
+    # whichever volume touches first strikes (one strike per target per Hit command).
+    assert [h[2][:-1] for h in hits[:6]] == [f"H_Battack_0{n}" for n in range(1, 7)], [h[2] for h in hits[:6]]
+    assert [h[2][-1] for h in hits[:4]] == ["L", "R", "L", "R"], [h[2] for h in hits[:4]]
+
+
+def test_mage_fireball_projectiles():
+    # Mage attack: fire_ball_start -> fire_ball_shot_weak (MagicShot H_fire_ball_weak, JsonBulletParam) flies
+    # 600 units to the warrior. MAGIC damage = DamagePower(MagicDamageAttackLvl 100 + 50, MagicDamageDefenseLvl
+    # 50 + 70) x damageRate_ 0.72 (PlayerJobParam mage/warrior Lvl1 plus starter items).
+    out, _ = shot(SLIGB, "--play", "--countdown", "0", "--class", "mage", "--opponent-near", "600",
+                  "--passive-opponents", "--test-attack", "40")
+    hits = HIT.findall(out)
+    assert hits and "was defeated by Player" in out, out[-2000:]
+    assert all(h[1] == "fire_ball_shot_weak" and h[2] == "H_fire_ball_weak" for h in hits), hits[:3]
+    expected = damage_power(150, 120) * 0.72
+    assert all(abs(float(h[4]) - expected) < 0.02 for h in hits), (expected, [h[4] for h in hits[:3]])
+
+
+def test_sylph_inherits_mage_attack():
+    # INFERRED class inheritance: player_sylph.json has no attack; with player_mage.json as its base the sylph
+    # fires H_fire_ball_weak with its own (lower) MagicDamageAttackLvl.
+    out, _ = shot(SLIGB, "--play", "--countdown", "0", "--class", "sylph", "--opponent-near", "600",
+                  "--passive-opponents", "--test-attack", "40", size="160x120")
+    hits = HIT.findall(out)
+    assert hits and all(h[2] == "H_fire_ball_weak" for h in hits) and "was defeated by Player" in out, out[-2000:]
+
+
+def test_skills_cost_ap_and_cool_down():
+    # Warrior slot A = SKILL_W_SMASH (SkillObtainingPattern pat000 order; PlayerSkillParam costAP_ 35, coolTime_ 1.2);
+    # warrior Lvl1 ApMax 60. Smash hits with H_Smash02 (damageRate_ 2.0 x DamagePower(150, 170) = 18.78).
+    out, _ = shot(SLIGB, "--play", "--countdown", "0", "--opponent-near", "200", "--passive-opponents",
+                  "--test-skill", "1")
+    uses = re.findall(r"skill: Player uses Smash \(SKILL_W_SMASH\), AP -35 -> (\d+), cool 1.2s", out)
+    assert uses and uses[0] == "25", out[-2000:]
+    assert len(uses) <= 3, uses  # AP 60 recovering 5.5/s cannot pay 35 every 0.5 s
+    smash = re.search(r"hit: Player smash H_Smash02 -> \S+ ([\d.]+) damage", out)
+    assert smash and abs(float(smash.group(1)) - 2 * damage_power(WARRIOR_ATTACK, WARRIOR_DEFENSE)) < 0.02, out[-2000:]
+    # Cleric Healing (Codex, docs/CLERIC_HEAL_RECOVERY.md): restores an injured, living recipient to full HP. The
+    # cleric is wounded by a 2000-unit fall first (fall damage 54.3 -> 10.7/65), then heals itself.
+    out, _ = shot(SLIGB, "--play", "--countdown", "0", "--opponents", "0", "--class", "cleric", "--test-fall", "2000",
+                  "--test-skill", "1")
+    assert "uses Healing (SKILL_C_HEALING), AP -20" in out, out[-2000:]
+    assert re.search(r"heal: Player heals Player [\d.]+ -> 65\.0", out), out[-2000:]
+
+
+def test_siege_weapons_fire():
+    # Built Ballista/Cannon placements can be mounted (E) and fired (gimShot): H_Ballista_Mv / H_catapult_ball shells
+    # (JsonBulletParam) exploding as H_Ballista_Ep / H_catapult. Reload and straight flight are placeholders.
+    out, _ = shot(SLIGB, "--play", "--countdown", "0", "--opponents", "0", "--test-siege-weapon", "Ballista",
+                  size="160x120")
+    assert "siege: Ballista fired H_Ballista_Mv" in out, out[-1500:]
+    assert re.search(r"gimmick hit: Player H_Ballista_Mv -> castle gcmoA_001 6\.0 damage", out), out[-1500:]
+    assert "explosion: Player H_Ballista_Ep" in out, out[-1500:]
+    out, _ = shot(SLIGB, "--play", "--countdown", "0", "--opponents", "0", "--test-siege-weapon", "Cannon",
+                  size="160x120")
+    assert "siege: Cannon fired H_catapult_ball" in out and "explosion: Player H_catapult" in out, out[-1500:]
+
+
+def test_build_siege_weapons():
+    # Materials piles (modelName2_) are built by holding the gimmick key: prototypes_ Ballista buildPoint_ 2400 /
+    # Cannon 3200 at warrior ConstructSpeed 100/s -> 24 s / 32 s; BuildBallista/BuildCannon OfflineExp 20 -> Lvl2.
+    for kind, secs in (("Ballista", 24.0), ("Cannon", 32.0)):
+        out, _ = shot(SLIGB, "--play", "--countdown", "0", "--opponents", "0", "--test-build-siege", kind, size="160x120")
+        held = float(re.search(r"test-build-siege: held ([\d.]+)s", out).group(1))
+        assert re.search(rf"built {kind} \S+ by Player", out) and abs(held - secs) < 1.1, (kind, held, out[-1500:])
+        assert "level up: Player Lvl2" in out, out[-1500:]
+
+
+def test_blownoff():
+    # H_Smash02 blowRadius_ 220, blowRate_ 2.3: blownoff with the native launch (300 x 2.3 + 1600 = 2290 units/s),
+    # half gravity while rising and g = 14000 (0x699040): apex ~375, ~0.56 s in the air, then "land".
+    out, _ = shot(SLIGB, "--play", "--countdown", "0", "--opponent-near", "200", "--passive-opponents",
+                  "--test-skill", "1", size="160x120")
+    m = re.search(r"landed: ([\d.]+)s in the air, rose (\d+), carried (\d+) units", out)
+    assert "H_Smash02" in out and m, out[-1500:]
+    assert 0.4 < float(m.group(1)) < 0.7 and 250 < int(m.group(2)) < 420, m.group(0)
+
+
+def test_fall_damage():
+    # PlayerBasicParam fallDamageDistance_ 1010 -> fallDamageHp_ 20 ... fallDamageDistanceMax_ 6200 -> 200 (linear):
+    # a 2000-unit fall costs 20 + 180 x 990 / 5190 = 54.3; under 1010 costs nothing.
+    out, _ = shot(SLIGB, "--play", "--countdown", "0", "--opponents", "0", "--test-fall", "2000", size="160x120")
+    assert "fall damage: Player fell 2000, 54.3 damage" in out, out[-1500:]
+    out, _ = shot(SLIGB, "--play", "--countdown", "0", "--opponents", "0", "--test-fall", "900", size="160x120")
+    assert "fall damage" not in out and "test-fall: hp 80.0" in out, out[-1500:]
+
+
+def test_boost_regeneration():
+    # Warrior Lvl1: HpRecoverSpeed 1.8 / ApRecoverSpeed 4.5 per second, then after 3.5 s (Hp/ApBoostRecoverStartSec)
+    # HpBoostRecoverSpeed 30 / ApBoostRecoverSpeed 25 per second.
+    out, _ = shot(SLIGB, "--play", "--countdown", "0", "--opponents", "0", "--test-regen", size="160x120")
+    v = {int(t): (float(h), float(a)) for t, h, a in re.findall(r"test-regen: t (\d+)s hp ([\d.]+) ap ([\d.]+)", out)}
+    assert abs(v[3][0] - 15.4) < 0.2 and abs(v[3][1] - 13.5) < 0.2, v
+    assert abs(v[5][0] - v[4][0] - 30) < 0.5 and abs(v[5][1] - v[4][1] - 25) < 0.5, v
+
+
+def test_area_spell():
+    # Mage skill B LightningStrike: cast_start -> cast -> cast_end, then H_lightning_strike (MAGIC, damageRate_ 5.9,
+    # blowRadius_ 240) explodes at the (placeholder) target: the enemy in front.
+    out, _ = shot(SLIGB, "--play", "--countdown", "0", "--class", "mage", "--opponent-near", "900",
+                  "--passive-opponents", "--test-skill", "2", size="160x120")
+    assert "skill: Player casts H_lightning_strike" in out, out[-1500:]
+    assert re.search(r"hit: Player cast_end_lightning_strike H_lightning_strike -> .* damage", out), out[-1500:]
+    assert " landed: " in out, out[-1500:]
+
+
+def test_buff_and_rush_skills():
+    # Chosen skills (--skills) replace the slot pattern. Fury (berserker B): furyDuration_ 7 s, attack level 600,
+    # H_Fury from the fury action. Super Guard (warrior B): 24 s at guard level 500. Rush (warrior A): rush_pre ->
+    # rush, straight ahead at rushSpeed_ 1600 for rushDuration_ 4.5 s (~7200 units when unobstructed).
+    out, _ = shot(SLIGB, "--play", "--countdown", "0", "--class", "berserker", "--skills", "Fury",
+                  "--opponent-near", "200", "--passive-opponents", "--test-skill", "2", size="160x120")
+    assert "buff: Player Fury 7 s (attack level 600, HP 9.0/s, AP 3.2/s)" in out and "H_Fury" in out, out[-1500:]
+    out, _ = shot(SLIGB, "--play", "--countdown", "0", "--skills", "SuperGuard", "--opponents", "0",
+                  "--test-skill", "2", size="160x120")
+    assert "buff: Player Super Guard 24 s (guard level 500)" in out, out[-1500:]
+    out, _ = shot(SLIGB, "--play", "--countdown", "0", "--skills", "Rush", "--opponents", "0",
+                  "--test-skill", "1", size="160x120")
+    m = re.search(r"rush: Player ran (\d+) units", out)
+    assert m and int(m.group(1)) > 1500, out[-1500:]
+
+
+def test_effects_parse_and_play():
+    # All 255 .gfx effects parse (node tree, class records, curves; docs/GFX_FORMAT.md). Texture names resolve
+    # except hud10_bug_0.gfx's (an unused HUD file whose textures are not in the archive).
+    r = run("--gfx-check")
+    assert r.returncode == 0 and "255 effects parsed, 0 failed" in r.stdout and "10 textures missing" in r.stdout, r.stdout
+    assert all("hud10_bug_0" in line for line in r.stdout.splitlines() if "not in the archive" in line), r.stdout
+    # ef_Cdus02c (dust burst: clouds + pebbles) plays as camera-facing sprites (field meanings INFERRED).
+    out, _ = shot(SLIGB, "--play", "--countdown", "0", "--opponents", "0", "--test-effect", "Cdus02c", size="160x120")
+    m = re.search(r"test-effect: Cdus02c spawned (\d+), peak sprites (\d+)", out)
+    assert m and int(m.group(2)) >= 10, out[-1500:]
+
+
+def test_ultimate_weapon_robot():
+    # Engineer team skill Ultimate Weapon: the gimmick_robot (grob01) with GimmickModelParam prototypes_ Robot hp_
+    # 3100, resistPhysics_ 0.92, resistMagic_ 0.75; the player's attack button runs its Attack1..7 chain (H_rob_*).
+    out, _ = shot(SLIGB, "--play", "--countdown", "0", "--class", "engineer", "--opponent-near", "400",
+                  "--passive-opponents", "--test-robot", size="160x120")
+    assert "robot: Player summons the Ultimate Weapon (HP 3100, resist x0.92 physical / x0.75 magic)" in out, out[-1500:]
+    assert re.search(r"hit: Robot attack1 H_rob_attack_01 -> ", out) and "was defeated by Robot" in out, out[-1500:]
+
+
+def test_charge_attack_levels():
+    # Warrior Charge Attack (A): held through charge_attack_pre_lv1..lv5, released into charge_attack_exec_lv5
+    # (H_Power05, damageRate_ 9.9). Level timing is a placeholder (one play of the looping charge clip per level).
+    out, _ = shot(SLIGB, "--play", "--countdown", "0", "--skills", "ChargeAttack", "--opponent-near", "200",
+                  "--passive-opponents", "--test-skill", "1", size="160x120")
+    assert "charge: Player level 5" in out and "charge: Player releases level 5" in out, out[-1500:]
+    assert "hit: Player charge_attack_exec_lv5 H_Power05" in out, out[-1500:]
+
+
+def test_rocketman():
+    # Warrior Rocketman (B): rocketman_begin -> exec (takeoff 1980 up, 2800 ahead, gravity / 1.5, ceiling +280) ->
+    # end -> rocketman_bomb on landing. Airtime ~0.42 s -> ~1180 units.
+    out, _ = shot(SLIGB, "--play", "--countdown", "0", "--skills", "Rocketman", "--opponents", "0",
+                  "--test-skill", "2", size="160x120")
+    m = re.search(r"rocketman: Player landed (\d+) units away", out)
+    assert m and 800 < int(m.group(1)) < 1600, out[-1500:]
+
+
+def test_double_spinning_levels():
+    # Berserker Double Spinning held: double_spinning_lv1 (H_DSpin01) repeats, lv2 (H_DSpin02) after
+    # doubleSpinningChangeTime_ 1.5 s, double_spinning_end on release.
+    out, _ = shot(SLIGB, "--play", "--countdown", "0", "--class", "berserker", "--opponent-near", "200",
+                  "--passive-opponents", "--test-skill", "1", size="160x120")
+    assert "H_DSpin01" in out, out[-1500:]
+    m = re.search(r"spin: Player level 2 after ([\d.]+) s", out)
+    assert m and abs(float(m.group(1)) - 1.5) < 0.1, out[-1500:]
+
+
+def test_engineer_repair():
+    # Engineer Repair (skill A): repair_begin -> repair_loop while held; repairSpeed_ 400 durability per second goes
+    # to the nearest damaged own gimmick in reach (here the own castle, damaged by 3000 for the test).
+    out, _ = shot(SLIGB, "--play", "--countdown", "0", "--class", "engineer", "--opponents", "0",
+                  "--test-place", "own-castle", "--test-skill", "1", size="160x120")
+    hp = [int(v) for v in re.findall(r"repair: Player repairs own castle, (\d+)/\d+", out)]
+    assert len(hp) >= 2 and all(abs(b - a - 400) <= 15 for a, b in zip(hp, hp[1:])), (hp, out[-1500:])
+    assert "SKILL_E_REPAIR effect not implemented" not in out, out[-1500:]
+
+
+def test_enchant():
+    # Mage EnchantFire (skill A) enchants the nearest ally for enchantDuration_ 30 s; an enchanted fighter's sixth
+    # swing is enc_fire_attack (H_enc_fire_attack_01, damageRate_ 1.83).
+    out, _ = shot(SLIGB, "--play", "--countdown", "0", "--class", "mage", "--allies", "1", "--opponents", "0",
+                  "--test-skill", "1", size="160x120")
+    assert re.search(r"enchant: Player gives \S+ enc_fire_attack for 30 s", out), out[-1500:]
+    out, _ = shot(SLIGB, "--play", "--countdown", "0", "--opponent-near", "200", "--passive-opponents",
+                  "--test-enchant", "enc_fire_attack", "--test-attack", "6", size="160x120")
+    assert "hit: Player attack5 H_attack_05" in out and "hit: Player enc_fire_attack H_enc_fire_attack_01" in out, out[-1500:]
+
+
+def test_cyclone_travels():
+    # Sylph skill B Cyclone: H_MiniTornado_01 travels initialRate_ 400 units/s for livingTime_ 6 s and hits the same
+    # enemy again after interval_ 60 frames (blowRadius_ 230 -> blownoff each time).
+    out, _ = shot(SLIGB, "--play", "--countdown", "0", "--class", "sylph", "--opponent-near", "600",
+                  "--passive-opponents", "--test-skill", "2", size="160x120")
+    assert "skill: Player casts H_MiniTornado_01 (400 units/s, 6 s)" in out, out[-1500:]
+    assert len(re.findall(r"H_MiniTornado_01 -> \S+ [\d.]+ damage", out)) >= 2, out[-1500:]
+
+
+def test_spell_cursor_steering():
+    # During the cast loop the stick moves the spell cursor (placeholder captureCursorSpeed_ 750, reach 1850) and the
+    # strike lands there instead of on the automatic target.
+    out, _ = shot(SLIGB, "--play", "--countdown", "0", "--class", "mage", "--opponent-near", "900",
+                  "--passive-opponents", "--test-skill", "2", "--test-skill-steer", size="160x120")
+    assert re.search(r"skill: Player casts H_lightning_strike at \([-\d, ]+\) \(aimed\)", out), out[-1500:]
+
+
+def test_ladder_climb():
+    # Ladder prototype buildPoint_ -> built by holding E; gimmick_ladder Appear swaps chit#0 (pile, collisionName0_)
+    # for chit#1 (ladder ramp, collisionName1_). On sligB glad01_001 the ramp reaches the castle wall top (y ~700).
+    out, _ = shot(SLIGB, "--play", "--countdown", "0", "--opponents", "0", "--test-build-siege", "Ladder",
+                  size="160x120")
+    assert re.search(r"built Ladder \S+ by Player", out) and "level up: Player Lvl2" in out, out[-1500:]
+    m = re.search(r"ladder-climb: \S+ from y (\d+) reached y (\d+)", out)
+    assert m and int(m.group(2)) - int(m.group(1)) > 550, out[-1500:]
+
+
+def test_battering_ram():
+    # BatteringRam prototype buildPoint_ 2700 -> 27 s; mounted it moves with its rider and left click slams
+    # H_battering_ram (radius_ 200, gimmickDamageRate_ 65, center_ z 300) into the gate until it breaks.
+    out, _ = shot(SLIGB, "--play", "--countdown", "0", "--opponents", "0", "--test-build-siege", "BatteringRam",
+                  size="160x120")
+    assert re.search(r"built BatteringRam \S+ by Player \(2700 points\)", out), out[-1500:]
+    assert "H_battering_ram -> Black gate" in out and "test-ram: enemy gate broken" in out, out[-1500:]
+
+
+def test_hit_kind_reactions():
+    # PlayerHitParam kind_ -> reaction (inferred): H_DSpin01 DAMAGE_REEL -> reel_<dir>; H_Stone01 DAMAGE_FAINT -> faint.
+    # The Sha00DamageReel* clips loop; the reel lasts one clip play (placeholder) and then control returns.
+    out, _ = shot(SLIGB, "--play", "--countdown", "0", "--class", "berserker", "--opponent-near", "200",
+                  "--passive-opponents", "--test-skill", "1", size="160x120")
+    assert re.search(r"reaction: \S+ reel_(front|back|left|right)", out), out[-1500:]
+    assert re.search(r"\(Black\) alive Lv\d hp [\d.]+/80 action stand", out), out[-1500:]
+    out, _ = shot(SLIGB, "--play", "--countdown", "0", "--opponent-near", "600", "--passive-opponents",
+                  "--test-skill", "2", size="160x120")
+    assert "H_Stone01" in out and re.search(r"\(Black\) alive Lv\d hp [\d.]+/80 action faint", out), out[-1500:]
+
+
+def test_difficulty_damage_rate():
+    # GameEnvironment difficulty_ NORMAL WhiteNormalDamageRate 0.85 (read as damage received): 9.39 -> 7.98.
+    out, _ = shot(SLIGB, "--play", "--countdown", "0", "--difficulty", "NORMAL", "--opponent-near", "250",
+                  "--test-idle", "3", size="160x120")
+    assert "difficulty NORMAL: damage taken White x0.85 Black x1.00" in out, out[-2000:]
+    m = re.search(r"hit: \S+ attack1 H_attack_01 -> Player ([\d.]+) damage", out)
+    assert m and abs(float(m.group(1)) - 0.85 * damage_power(WARRIOR_ATTACK, WARRIOR_DEFENSE)) < 0.02, out[-2000:]
+
+
+def test_in_match_level_up():
+    # PlayerLevelUpParam OfflineExp: BuildMonument 10, DamageCastleGate 5 per 500, BreakCastleGate 100; Level2 at 20
+    # cumulative exp; stats switch to PlayerJobParam warriorParam_ Lvl2 (HpMax 95).
+    out, _ = shot(SLIGB, "--play", "--countdown", "0", "--opponents", "0", "--allies", "3", "--test-match", "900",
+                  "--test-match-log", "900", size="160x120")
+    assert re.search(r"level up: \S+ Lvl2 \(exp 2\d, HP \d+/95\)", out), out[-3000:]
+    assert re.search(r"level up: \S+ Lvl3 ", out), out[-3000:]
+
+
+def test_minimap_markers_on_sligb():
+    # minimap_sligB.dds with markers (64 units/px about the origin, verified on sligB/sseaB): the player marker
+    # (0xffd040) is drawn inside the minimap panel in the top-right corner, near the White castle.
+    from PIL import Image
+    # Text HUD: the square panel; original HUD: the same map inside its map ring (centre 1163, 104, radius 68: the
+    # HUD -> MapSet -> map_map clip positions).
+    for hud, box in (("text", (1280 - 12 - 259, 100, 1280 - 12, 100 + 259)), ("original", (1095, 36, 1231, 172))):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "m.bmp"
+            r = run(SLIGB, "--play", "--countdown", "0", "--opponents", "0", "--size", "1280x720", "--screenshot", out,
+                    "--hud", hud)
+            assert r.returncode == 0, r.stdout + r.stderr
+            im = Image.open(out).convert("RGB")
+            im.load()
+        panel = im.crop(box)
+        xs = [i % panel.width for i, p in enumerate(panel.getdata()) if p[0] > 230 and 190 < p[1] < 225 and p[2] < 100]
+        assert len(xs) > 10, (hud, len(xs))
+        if hud == "text":
+            assert sum(xs) / len(xs) > panel.width * 0.8, (hud, sum(xs) / len(xs))  # White castle at x +17349: right
+            continue
+        # Original HUD: the map inside the movie, player-centred and turned so the camera's forward is up (as the
+        # clone's): the player arrow (mapI_me) at the ring centre, the own castle crown (mapI_cas_Bm, blue) just
+        # below it at the spawn, and the north marker (mapI_directionSet) on the right of the ring like the clone's.
+        assert abs(sum(xs) / len(xs) - panel.width / 2) < 12, (hud, sum(xs) / len(xs))
+        blue = [(i % panel.width, i // panel.width) for i, p in enumerate(panel.getdata()) if p[2] > 180 and p[0] < 90 and p[1] < 140]
+        assert len(blue) > 40 and abs(sum(x for x, _ in blue) / len(blue) - panel.width / 2) < 15, len(blue)
+        ring = im.crop((1222, 118, 1250, 152))  # "N" just outside the ring on the right
+        assert sum(1 for p in ring.getdata() if min(p) > 200) > 15, "north marker not on the right"
+
+
+def test_title_screen():
+    # --ui title: UI_main logo.dds over UI_menu_bg menu_bg_I14F.dds; castle-war stages from gemini_stage_table
+    # (non-EXTRA ids with a mini stage file); class names TXSTN*, "Class" TXMRT00032, "Start" TXMIC00003.
+    out, px = shot("--ui", "title", size="640x360")
+    assert "title: 11 castle-war stages" in out, out
+    assert len(set(px)) > 5000, len(set(px))  # photographic backdrop and logo, not a flat fill
+
+
+def test_ally_bot_wins_match():
+    # Three White ally bots (placeholder AI) build the neutral towers, follow the navmesh across sligB, break the
+    # Black gate (hp_ 15000) and destroy the Black castle monument before PlayTime 900 ends; the in-match mission
+    # script receives the win and reports "clear". (One Lvl1 bot alone only wins on time-up durability.)
+    out, _ = shot(SLIGB, "--play", "--countdown", "0", "--opponents", "0", "--allies", "3", "--test-match", "900",
+                  "--test-match-log", "900", size="160x120")
+    assert "Black gate broken by" in out and "game set: White wins (castle monument destroyed)" in out, out[-3000:]
+    assert re.search(r"tower \d is now White", out), out[-3000:]  # builds neutral towers on the way (hold gimmick)
+    assert "script> Game Set Win White!" in out and "result=clear" in out, out[-3000:]
+    t = float(re.search(r"test-match: match over after ([\d.]+)s", out).group(1))
+    assert t < 900, t  # before PlayTime 900 runs out
+
+
+def test_rebirth_default_without_mission():
+    # Without a mission script the mode's seed applies: GameEnvironment modeSetting_ Mode_Wars GameSeedSetting
+    # "SinglePlay" -> seedSetting_ SinglePlay NormalRebirthTime 7 (replaces the 8 s RebirthTimer debug default).
+    out, _ = shot(SLIGB, "--play", "--countdown", "0", "--opponent-near", "250", "--passive-opponents",
+                  "--test-attack", "30", "--no-mission")
+    back = float(re.search(r"opponent back after ([\d.]+)s", out).group(1))
+    assert 6.5 < back < 7.5 and "rebirth W7 B7" in out and "NormalRebirthTime 7 s" in out, out
+
+
+def test_enemy_gate_breaks():
+    # Gate: prototypes_ CastleGate hp_ 15000, resistPhysics_ 0.4 (Lvl5 H_attack_01: 200 x 1.0 x 0.4 = 80 per hit).
+    out, _ = shot(SLIGB, "--play", "--countdown", "0", "--opponents", "0", "--level", "5", "--test-siege", "gate")
+    first = re.search(r"gimmick hit: Player H_attack_01 -> Black gate ([\d.]+) damage, hp (\d+)/15000", out)
+    assert first and abs(float(first.group(1)) - 80) < 0.1, out
+    assert "Black gate broken by Player" in out and "test-siege: gate fell" in out, out
+
+
+def test_ui_flow_keyboard_to_skirmish_launch():
+    # The original menu flow (UI_main/multiplay_true.sgfx driven from Data/json/menu/menuButtonParam.json), keyboard
+    # only: title (Enter) -> Main Menu (mainWif) -> Play -> Single Player -> Skirmish Mode -> Normal -> stage list ->
+    # 7th stage -> launch request. Sounds are the native SE_SYS table (RVA 0x13A1CD0): OK SE000050, cursor SE000000.
+    # Skirmish first asks to play the tutorial (native dialog over the menu): Right, Enter = No.
+    keys = ("enter,wait:90,enter,wait:60,down,wait:10,enter,wait:60,down,wait:10,enter,wait:60,right,wait:10,enter,"
+            "wait:60,down,wait:10,enter,wait:60,right,wait:10,enter,wait:10")  # Rainbow -> Snowman (grid, as the clone)
+    out, _ = shot("--ui", "flow", "--movie-advance", "45", "--movie-input", keys, size="320x180")
+    opened = re.findall(r"^ui open (\w+)", out, re.M)
+    assert opened == ["title", "mainWif", "gamePlay", "singlemode", "comlevel", "commenu"], opened
+    assert "ui se SE_SYS_TITLE_START SE000050" in out and "ui se SE_SYS_OK SE000050" in out, out[-2000:]
+    assert out.count("ui se SE_SYS_MOVE_CURSOR SE000000") == 4, out.count("ui se SE_SYS_MOVE_CURSOR SE000000")
+    assert "ui call setBtnInfo(1, $TXMMA00031" in out  # PC main menu: "Update Information" in mainWif slot 1
+    assert "ui call setBtnInfo(5, $TXMMA00008, , , true, false, 128" in out  # state 128 hides Download Content
+    assert "input: final focus stage_select.right.buttons.button7" in out, out[-1500:]
+    # Page 1 of the PC list (MenuNum order, column-major): button7 is Snowman (sligB), as in Happy Clone.
+    assert "ui launch skirmish sligB ($TXCNA00907) --play --audio --difficulty COM_HARD" in out, out[-1500:]
+    assert "as2 0 errors" in out
+
+
+def test_ui_flow_controller_navigation():
+    # Controller navigation: scripted XInput gamepad states (--pad-input) go through PadInput::Update, the same
+    # translation as the live XInput poll (left stick / d-pad -> arrows, A 96, B 97, LB 100, RB 103). Title (A) ->
+    # Main Menu -> Play -> (stick down) Single Player -> (d-pad down) Skirmish -> tutorial prompt (d-pad right, A = No)
+    # -> Normal -> stage list: RB / LB turn pages, d-pad right moves in the grid, B returns to Skirmish Mode with
+    # Normal still selected (cancel sound), A again, Snowman, A launches.
+    pad = ("a,wait:90,a,wait:60,ldown,wait:10,a,wait:60,ddown,wait:10,a,wait:60,dright,wait:10,a,wait:60,ddown,"
+           "wait:10,a,wait:60,rb,wait:20,lb,wait:20,dright,wait:10,b,wait:40,a,wait:60,dright,wait:10,a,wait:10")
+    out, _ = shot("--ui", "flow", "--movie-advance", "45", "--pad-input", pad, size="320x180")
+    for line in ("pad ldown -> key down down", "pad ddown -> key down down", "pad dright -> key right down",
+                 "pad a -> key a down", "pad b -> key b down", "pad rb -> key rb down", "pad lb -> key lb down"):
+        assert line in out, (line, out[-2000:])
+    opened = re.findall(r"^ui open (\w+)", out, re.M)
+    assert opened == ["title", "mainWif", "gamePlay", "singlemode", "comlevel", "commenu", "comlevel", "commenu"], opened
+    assert "ui dialog closed: no" in out
+    assert "ui select commenu stage 0 sforA" in out  # RB: page 2
+    assert "ui se SE_SYS_CANCEL SE000100" in out and out.count("ui select comlevel 1 $TXMCT00010") >= 2
+    assert out.count("ui se SE_SYS_MOVE_CURSOR SE000000") >= 6 and "ui se SE_SYS_OK SE000050" in out
+    assert "ui launch skirmish sligB ($TXCNA00907) --play --audio --difficulty COM_HARD" in out, out[-1500:]
+    assert "input: final focus stage_select.right.buttons.button7" in out and "as2 0 errors" in out
+
+
+def test_ui_flow_cancel_returns_and_restores_selection():
+    # Esc on the stage list returns to Skirmish Mode with its previous selection (Normal), with the cancel sound.
+    out, _ = shot("--ui", "flow", "--flow-scene", "vsc_comlevel", "--movie-advance", "30", "--movie-input",
+                  "down,enter,wait:60,esc,wait:30", "--movie-get", "selectBtnIndex", size="320x180")
+    assert "ui se SE_SYS_CANCEL SE000100" in out and "ui action commenu[0] BTN[0]" in out, out[-1500:]
+    assert re.findall(r"^ui open (\w+)", out, re.M) == ["comlevel", "commenu", "comlevel"], out[-1500:]
+    assert "movie get selectBtnIndex = 1" in out and "input: final focus menu.button.button2" in out, out[-800:]
+
+
+def test_ui_clik_focus_and_labels():
+    # CLIK components get onLoad (configUI -> initialized) and the controller's labels; focus moves clear the old
+    # button's `focused` bit (ToInt32 wrap: 4294967295 ^ 1 = -2); the movie's own selectBtn(1) is overridden.
+    out, _ = shot("--ui", "flow", "--flow-scene", "vsc_comlevel", "--movie-advance", "30", "--movie-input",
+                  "down,enter,wait:60,down,down,wait:30", "--movie-get", "stage_select.right.buttons.button1.focused",
+                  "--movie-get", "stage_select.right.buttons.button3.focused", "--movie-get",
+                  "menu.button.button1.initialized", "--movie-get", "stage_select.right.buttons.button1.textField.text",
+                  "--movie-get", "stage_select.mapinfo.textfield3.text", size="320x180")
+    assert "stage_select.right.buttons.button1.focused = 0" in out and "button3.focused = 1" in out, out[-900:]
+    assert "menu.button.button1.initialized = true" in out
+    assert "stage_select.right.buttons.button1.textField.text = $TXCNA00902" in out  # Rainbow (MenuNum 1)
+    assert "stage_select.mapinfo.textfield3.text = 15" in out  # PlayTime 900 -> 15 : 00
+
+
+def test_ui_key_glyphs_and_tokens():
+    # Imported key help (../UI_keyhelp2/keyhelp2.swf#keyhelp) shows #TXCKH00021 with keyboard key caps for the pad
+    # glyphs (button_a -> key_enter ...); PC [action] tokens expand through KeyboardCustomize -> KEYNAME_*.
+    out, px = shot("--ui", "flow", "--flow-scene", "vsc_mainmenu", "--movie-advance", "90", "--movie-get",
+                   "menu.keyhelp.keyHelp.btn1.text1.style_select_textField.text", "--movie-string", "PXTIP00014",
+                   "--movie-string", "PXTBA00242", size="1280x720")
+    assert "movie import ../UI_keyhelp2/keyhelp2.swf#keyhelp -> 573" in out, out[:1500]
+    # PC key help is one key-help button per pair (Happy Clone: "X Treasure Map / Enter Accept / Esc Back"):
+    # #TXCKH00021 is split into TXK strings and passed right to left (str1 = rightmost).
+    assert "ui call setKeyHelpString(#TXKBB00001, #TXKAB00001, #TXKXB00001)" in out, out[-1500:]
+    assert "style_select_textField.text = #TXKBB00001" in out
+    # The account layer (Happy Clone's bindings by default): map TAB, guard/shot MOUSE2.
+    assert "PXTIP00014 = Press the [ TAB ] button" in out and "[ MOUSE1 ] while guarding with [ MOUSE2 ]" in out, out[-600:]
+    for key in ("PXTIP00014 = ", "PXTBA00242 = "):  # no literal pad / action tokens ([A], [mapMenu] ...) left
+        line = next(l for l in out.splitlines() if key in l)
+        assert not re.search(r"\[(A|B|X|Y|LB|RB|LT|RT|[a-z]\w*)\]", line), line
+    # Key caps are light grey bitmaps inside the black key-help bar (x 900..1220, y 650..680)
+    caps = [p for i, p in enumerate(px) if 900 <= i % 1280 <= 1220 and 650 <= i // 1280 <= 680 and min(p) > 170 and
+            max(p) - min(p) < 25]
+    assert len(caps) > 300, len(caps)
+
+
+def test_ui_original_fonts_filters_and_states():
+    # Font_en.sgfx DefineFont3 glyphs (FOT-ComicReggae Std B behind gfxfontlib's $CommicRaggae), drop-shadow filters
+    # (black outlines) and CLIK button states: unselected main-menu buttons show white labels, as in Happy Clone.
+    out, px = shot("--ui", "flow", "--flow-scene", "vsc_mainmenu", "--movie-advance", "90", size="1280x720")
+    assert "font FOT-ComicReggae Std B: 7853 glyphs" in out and "font FOT-Rowdy Std EB: 7846 glyphs" in out, out[:800]
+    # gfxfontlib (UI_common/gfxfontlib.swf) is decoded by the import linker: its exported fonts bind to Font_en.
+    assert "movie import ../UI_common/gfxfontlib.swf#$CommicRaggae" in out, out[:1500]
+    assert "movie import ../UI_common/gfxfontlib.swf#$GeminiNewFont" in out, out[:1500]
+    at = lambda x0, y0, x1, y1: [px[y * 1280 + x] for y in range(y0, y1) for x in range(x0, x1)]
+    title = at(68, 50, 210, 80)  # "Main Menu": orange glyphs with a black outline
+    assert sum(1 for p in title if p[0] > 220 and 120 < p[1] < 190 and p[2] < 60) > 150
+    assert sum(1 for p in title if max(p) < 30) > 150
+    label = at(115, 180, 330, 205)  # "Update Information" (unselected): white text, not the disabled frame
+    assert sum(1 for p in label if min(p) > 225) > 250, sum(1 for p in label if min(p) > 225)
+    # The drop-shadow outline against Happy Clone (v2_main.png, same screen): near-black outline pixels (max < 14; the
+    # panel is ~ (18, 20, 18)) around "Main Menu" lie within 2 px of the clone's both ways (measured ~0.81 / 0.80);
+    # with filters skipped (HW_NO_FILTERS) there is no outline at all.
+    clone = _clone_px("v2_main.png")
+    box = [(x, y) for y in range(48, 84) for x in range(60, 215)]
+    outline = lambda pix: {(x, y) for x, y in box if max(pix[y * 1280 + x]) < 14}
+    near = lambda a, b: sum(1 for x, y in a if any((x + i, y + j) in b for i in range(-2, 3) for j in range(-2, 3))) / max(1, len(a))
+    ours, theirs = outline(px), outline(clone)
+    assert len(theirs) > 300 and near(ours, theirs) > 0.7 and near(theirs, ours) > 0.7, (len(ours), len(theirs), near(ours, theirs), near(theirs, ours))
+    _, off = _shot_env({"HW_NO_FILTERS": "1"}, "--ui", "flow", "--flow-scene", "vsc_mainmenu", "--movie-advance", "90", size="1280x720")
+    assert near(theirs, outline(off)) < 0.2, near(theirs, outline(off))
+
+
+def test_ui_clone_matched_menus():
+    # Fixes from the Happy Clone comparison (2026-11-01 captures, work/claude/goal/clone/): the Play menu shows its
+    # icons (icon sprite frames 1..8) and Item Shop (state 256 cleared on PC); the stage list keeps its key help after
+    # the panel rewinds to "start" (Flash rewind keeps instances placed again at the same depth).
+    out, _ = shot("--ui", "flow", "--flow-scene", "vsc_gameplay", "--movie-advance", "60", size="320x180")
+    # Through the native wrappers (MenuController): state normalized (visible -> 0x10), icons via setBtnIcon (0..8).
+    assert "setBtnInfo(0, $TXMMA00001, , , true, true, 16, 0, 0, 0)\nui call setBtnIcon(0, 1)" in out, out[-1500:]
+    assert "setBtnInfo(2, $TXMIS00001, , , true, true, 16, 0, 0, 0)\nui call setBtnIcon(2, 8)" in out
+    assert "setBtnInfo(5, $TXMMA00106, , , true, true, 16, 0, 0, 0)\nui call setBtnIcon(5, 4)" in out  # Item Shop
+    out, _ = shot("--ui", "flow", "--flow-scene", "vsc_comlevel", "--movie-advance", "30", "--movie-input",
+                  "down,enter,wait:60", "--movie-get", "stage_select.key.keyHelp.btn1.text1.style_select_textField.text",
+                  size="320x180")
+    assert "style_select_textField.text = #TXKBB00001" in out, out[-600:]
+    assert "setKeyHelpString(#TXKBB00001, #TXKAB00001, #TXKYB00005)" in out  # Y Equip Item / Enter / Esc (clone)
+
+
+def test_ui_stage_list_pages():
+    # The PC stage list (Happy Clone, three pages): every gemini_stage_table stage with a MenuNum and a mini stage file,
+    # by MenuNum, 11 per page through the movie's hsBeginPage pager; Page Down wraps 3 -> 1 and keeps the cursor index.
+    out, _ = shot("--ui", "flow", "--flow-scene", "vsc_comlevel", "--movie-advance", "30", "--movie-input",
+                  "down,enter,wait:60,down,down,pagedown,wait:20", "--movie-get",
+                  "stage_select.right.buttons.hsPager.pageText.text", "--movie-get",
+                  "stage_select.right.buttons.button1.textField.text", size="320x180")
+    assert "ui call hsBeginPage(0, 3)" in out and "ui call hsBeginPage(1, 3)" in out, out[-2000:]
+    assert "ui select commenu stage 2 scloC" in out  # page 2, third button: Bird God
+    assert "hsPager.pageText.text = 2 / 3" in out and "button1.textField.text = $TXCNA00912" in out, out[-600:]
+    # Page 1 previews: mapflame frames follow the table rows (sligA is row 7), Rainbow first, Snowman 7th.
+    assert "ui call setStageInfo(1, 15, 0, 24, 2, 7)" in out, out[-3000:]
+    out, _ = shot("--ui", "flow", "--flow-scene", "vsc_comlevel", "--movie-advance", "30", "--movie-input",
+                  "down,enter,wait:60,pagedown,wait:5,pagedown,wait:5,pagedown,wait:20", size="320x180")
+    assert re.findall(r"^ui stage page (\d) / 3", out, re.M) == ["2", "3", "1"], out[-2000:]
+    assert "setBtnInfo(5, $TXCNA00929" in out  # page 3 ends with Deep Sea (Beta), sseaQ (MenuNum 28)
+
+
+def test_ui_stage_list_grid_matches_clone():
+    # The stage list is a two-column grid, as in Happy Clone (2026-11-02): six Downs from Rainbow walk the left column
+    # and turn the page at its bottom (Ketchup Avenue -> page 2, Forest: v3_stage_snowman.png before the fix showed
+    # the clone there), Up at the top turns back to Ketchup Avenue (v3_stage_up.png), Right from Rainbow is Snowman.
+    base = ("--ui", "flow", "--flow-scene", "vsc_comlevel", "--movie-advance", "30", "--movie-input")
+    out, _ = shot(*base, "down,enter,wait:60,down,down,down,down,down,wait:10", size="320x180")
+    assert "ui select commenu stage 5 " in out and "ui stage page" not in out, out[-1500:]  # Ketchup Avenue, page 1
+    out, _ = shot(*base, "down,enter,wait:60,down,down,down,down,down,down,wait:10", size="320x180")
+    assert "ui stage page 2 / 3" in out and re.findall(r"^ui select commenu stage (\d+) (\w+)", out, re.M)[-1][0] == "0",         out[-1500:]  # page 2, first button (Forest)
+    out, _ = shot(*base, "down,enter,wait:60,down,down,down,down,down,down,wait:10,up,wait:10", size="320x180")
+    assert re.findall(r"^ui stage page (\d) / 3", out, re.M) == ["2", "1"], out[-1500:]
+    assert re.findall(r"^ui select commenu stage (\d+)", out, re.M)[-1] == "5", out[-1500:]  # back on Ketchup Avenue
+    out, _ = shot(*base, "down,enter,wait:60,right,wait:10", size="320x180")
+    assert re.findall(r"^ui select commenu stage (\d+) (\w+)", out, re.M)[-1] == ("6", "sligB"), out[-1500:]  # Snowman
+
+
+def test_ui_skirmish_tutorial_prompt_matches_clone():
+    # Single Player -> Skirmish Mode asks first (seen in Happy Clone, 2026-11-02; that frame's capture was overwritten
+    # by the next one, so its geometry is checked against the clone's same-style dialog v2_dialog_mission.png): the
+    # native dialog layer over the menu shows UI_dialog's MultiDialog with TXCDI00129 and Yes / No, Yes focused.
+    # No -> the difficulty menu; Yes -> the Tutorial menu. Until the save profile records the tutorial as done.
+    with tempfile.TemporaryDirectory() as tmp:
+        save = Path(tmp) / "p.json"
+        out, px = shot("--ui", "flow", "--flow-scene", "vsc_singlemode", "--save-file", save, "--movie-advance", "30",
+                       "--movie-input", "down,wait:10,enter,wait:60", size="1280x720")
+        assert "ui dialog $TXCDI00129" in out and "ui open comlevel" not in out, out[-1500:]
+        orange = lambda p: p[0] > 170 and 50 < p[1] < 170 and p[2] < 90
+        for pixels in (px, _clone_px("v2_dialog_mission.png")):  # centred frame, thin orange border
+            xs = [x for x in range(150, 1130) if orange(pixels[300 * 1280 + x])]
+            left, right = [x for x in xs if x < 450], [x for x in xs if x > 830]
+            assert left and right and abs((left[0] + right[-1]) / 2 - 640) <= 4, (left, right)
+            assert left[-1] - left[0] <= 3 and right[-1] - right[0] <= 3, (left, right)
+        text = [p for y in range(250, 300) for x in range(320, 960) for p in [px[y * 1280 + x]] if min(p) > 220]
+        assert len(text) > 1500, len(text)  # the two message lines
+        out, _ = shot("--ui", "flow", "--flow-scene", "vsc_singlemode", "--save-file", save, "--movie-advance", "30",
+                      "--movie-input", "down,wait:10,enter,wait:60,right,wait:10,enter,wait:60", size="320x180")
+        assert "ui dialog closed: no" in out and "ui open comlevel (push)" in out, out[-1500:]
+        out, _ = shot("--ui", "flow", "--flow-scene", "vsc_singlemode", "--save-file", save, "--movie-advance", "30",
+                      "--movie-input", "down,wait:10,enter,wait:60,enter,wait:60", size="320x180")
+        assert "ui dialog closed: yes" in out and "ui host screen vsc_tut (from singlemode)" in out, out[-1500:]
+        save.write_text('{"version": 2, "items": [], "loadouts": {}, "settings": {"tutorialDone": 1}}', encoding="utf-8")
+        out, _ = shot("--ui", "flow", "--flow-scene", "vsc_singlemode", "--save-file", save, "--movie-advance", "30",
+                      "--movie-input", "down,wait:10,enter,wait:60", size="320x180")
+        assert "ui dialog" not in out and "ui open comlevel (push)" in out, out[-1500:]
+
+
+def test_original_hud_in_match():
+    # The original HUD (UI_NewHUD/HUD.sgfx) driven per Codex's docs/HUD_NATIVE_CONTRACT.md: HPGauge / MPGauge X scale =
+    # raw current (cap 250), level text, EXP frame, damage trail, timer states (0 or >=60 normal, 10..59 red, 1..9
+    # flash). Against Happy Clone (v3_match_06.png, Lv1 Warrior at full 80 HP): the HP fill is ~3.38 px per HP point
+    # there; ours at 1280x720 must scale the same, and the HP/level frame outline must overlap the clone's.
+    play = (DATA / "stage/mini/sligB.bres", "--play", "--class", "warrior", "--countdown", "0")
+    out, px = shot(*play, "--test-match", "120", size="1280x720")
+    assert "play: original HUD UI_NewHUD/HUD.sgfx" in out, out[-1500:]
+    m = re.search(r"^hud: hp ([\d.]+)/80 trail ([\d.]+) ap 60/60 lv 1 exp 0 \(0\.00\) time 779 state 1 skills ", out, re.M)
+    assert m, out[-800:]
+    hp = float(m.group(1))
+    green = [x for x in range(100, 520) if px[52 * 1280 + x][1] > 150 and px[52 * 1280 + x][2] < 90
+             and px[52 * 1280 + x][0] < 220]
+    assert green and hp > 5, (hp, green[:3])
+    per_hp = (green[-1] - green[0] + 1) / hp
+    assert abs(per_hp - 271 / 80) < 0.25, per_hp  # clone: 271 px for 80 HP
+    clone = _clone_px("v3_match_06.png")
+    dark = lambda pix: [max(pix[y * 1280 + x]) < 45 for y in range(10, 115) for x in range(30, 440)]
+    assert _iou(dark(px), dark(clone)) > 0.25, _iou(dark(px), dark(clone))
+    for t, state in (("845", 2), ("895", 3)):  # 55 s left -> red digits; 5 s left -> the flash state
+        out, _ = shot(*play, "--test-match", t, size="320x180")
+        assert re.search(rf"^hud: .* state {state} skills ", out, re.M), out[-600:]
+    out, _ = shot(*play, "--test-match", "60", "--hud", "text", size="320x180")
+    assert "original HUD" not in out and "hud:" not in out  # --hud text: ours
+
+
+def test_skill_learning_matches_native_contract():
+    # docs/NATIVE_UI_REQUESTS_1_5.md section 1: ordered learning (63D1C0: first unowned pattern skill whose category
+    # A/B/team holds < 3), level + 1 initial attempts (692604..6926A7). Every class's pat000 at Lv1 and Lv5 must give
+    # the contract's slots (work/codex/ui_followup/output/contract.json examples, checked natively by Codex).
+    contract = json.loads((ROOT / "work/codex/ui_followup/output/contract.json").read_text(encoding="utf-8"))
+    cats = {"A": 0, "B": 1, "T": 2}
+    for ex in contract["skills"]["examples"]:
+        for want in (ex["levels"][0], ex["levels"][4]):
+            out, _ = shot(SLIGB, "--play", "--class", ex["class_name"], "--level", str(want["level"]), "--skill-pattern",
+                          ex["pattern"], "--countdown", "0", "--test-match", "1", "--opponents", "0", size="160x120")
+            got = [[], [], []]
+            for kind, cat in re.findall(r"^skill learned: Player: .* \((\w+)\), category ([ABT]), Lvl", out, re.M):
+                got[cats[cat]].append(kind)
+            assert got == want["slots"], (ex["class_name"], want["level"], got, want["slots"])
+    # A level-up in a match makes one more learning attempt (693C00): a levelling fighter learns one skill at Lvl2.
+    out, _ = shot(SLIGB, "--play", "--countdown", "0", "--opponents", "0", "--allies", "3", "--test-match", "900",
+                  "--test-match-log", "900", size="160x120")
+    m = re.search(r"^level up: (\S+) Lvl2 ", out, re.M)
+    assert m, out[-2000:]
+    tail = out[m.start():]
+    assert re.search(rf"^skill learned: {re.escape(m.group(1))}: .*, Lvl2$", tail, re.M), tail[:800]
+
+
+def test_key_bindings_listed_and_named():
+    # --list-bindings prints all 44 key fields with the effective key and its layer; --bind takes key names.
+    with tempfile.TemporaryDirectory() as tmp:
+        save = Path(tmp) / "p.json"
+        r = run("--list-bindings", "--save-file", save)
+        rows = [l.split() for l in r.stdout.splitlines() if l and not l.startswith(("language", "field"))]
+        assert len(rows) == 44, r.stdout
+        assert "mapMenu                  9      [ TAB ]      clone default" in r.stdout, r.stdout
+        assert "skillA                   49     [ 1 ]        KeyboardCustomize.json" in r.stdout
+        run("--bind", "gimmick=G", "--bind", "skillA=MOUSE3", "--save-file", save)
+        r = run("--list-bindings", "--save-file", save)
+        assert "gimmick                  71     [ G ]        saved" in r.stdout, r.stdout
+        assert "skillA                   1024   [ MOUSE3 ]   saved" in r.stdout
+        assert "camReset                 81     [ Q ]        saved" in r.stdout  # the clone defaults kept
+        r = run("--bind", "shot=NOPE", "--save-file", save)
+        assert "rejected: unknown key" in r.stdout and r.returncode == 1
+
+
+def test_key_bindings_editable_and_persisted():
+    # Bindings are editable and saved (KEYBOARD_NATIVE_CONTRACT.md requirement): compiled + table layers, then the
+    # account layer from the profile ("bind.<field>"), Happy Clone's bindings when none are saved (user decision).
+    # --bind changes one; --reset-bindings returns the account layer to the installed table values (map M, guard
+    # SPACE). Gameplay input, Controls, key help and tokens all read this one map.
+    tip = ("--ui", "flow", "--flow-scene", "vsc_mainmenu", "--movie-advance", "2", "--movie-string", "PXTIP00014")
+    with tempfile.TemporaryDirectory() as tmp:
+        save = Path(tmp) / "p.json"
+        out, _ = shot(*tip, "--save-file", save, size="160x90")
+        assert "Press the [ TAB ] button" in out, out[-400:]  # no saved bindings: the clone's account layer
+        r = run("--save-file", save, "--bind", "mapMenu=71")  # G
+        assert r.returncode == 0 and "save: bind mapMenu = 71" in r.stdout, r.stdout
+        out, _ = shot(*tip, "--save-file", save, size="160x90")
+        assert "Press the [ G ] button" in out, out[-400:]
+        saved = json.loads(save.read_text(encoding="utf-8"))["settings"]
+        assert saved["bind.mapMenu"] == 71 and saved["bind.shot"] == 512, saved  # the rest of the clone layer kept
+        r = run("--save-file", save, "--reset-bindings")
+        assert r.returncode == 0 and "key bindings reset" in r.stdout, r.stdout
+        out, _ = shot(*tip, "--save-file", save, "--movie-string", "PXTBA00242", size="160x90")
+        assert "Press the [ M ] button" in out and "guarding with [ SPACE ]" in out, out[-600:]
+        r = run("--save-file", save, "--bind", "noSuchKey=5")
+        assert r.returncode == 1 and "rejected: no such binding field" in r.stdout, r.stdout
+
+
+def test_ui_tutorial_screen_original():
+    # The PC Tutorial screen (docs/NATIVE_UI_REQUESTS_1_5.md section 4): UI_menu/campaign.sgfx, root on c5 (the
+    # `tutorial` clip), SceneStart("tutorial_mission"), setMissionSelectParam rows 1..3 (cam_TUTORIAL_01 lessons;
+    # after the first, "$TXMCT00015" until cleared), refleshTutorialSelectScreen, setFocusTutorialButton. As the
+    # clone shows it: "Tutorial", "The introduction to war" focused, two "???", Back, help "Learn the rules of war"
+    # (the original sword-hilt buttons). A native-side controller owns input: Down focuses row 2 (locked: refused),
+    # Up + Enter launches lesson 1 (CM:mission00.nut on sligB in the match child), Esc closes.
+    with tempfile.TemporaryDirectory() as tmp:
+        save = Path(tmp) / "p.json"
+        base = ("--ui", "flow", "--flow-scene", "vsc_singlemode", "--save-file", save, "--movie-advance", "30",
+                "--movie-input")
+        out, px = shot(*base, "down,down,wait:10,enter,wait:60", "--movie-get", "host:_currentframe",
+                       "--movie-get", "host:MenuName", size="1280x720")
+        assert "ui host screen vsc_tut (from singlemode)" in out and "host:_currentframe = 6" in out, out[-1500:]
+        assert "host:MenuName = tutorial_mission" in out and "host vsc_tut: as2 0 errors" in out, out[-1500:]
+        for row in ("setMissionSelectParam(1, $TXCMT00001, $TXCMT00011", "setMissionSelectParam(2, $TXMCT00015",
+                    "setMissionSelectParam(3, $TXMCT00015", "setFocusTutorialButton(1)"):
+            assert "ui tutorial call " + row in out, (row, out[-2000:])
+        white = lambda y, x0=60, x1=520: sum(1 for x in range(x0, x1) for yy in range(y - 10, y + 10)
+                                               if min(px[yy * 1280 + x]) > 220)
+        for y in (152, 230, 306, 383, 601):  # four button labels and the help line
+            assert white(y, 60, 900 if y == 601 else 520) > 40, (y, white(y))
+        out, _ = shot(*base, "down,down,wait:10,enter,wait:60,down,wait:10,enter,wait:10,up,wait:10,enter,wait:10,"
+                      "esc,wait:30", size="320x180")
+        assert "ui tutorial focus 2" in out and "ui tutorial lesson 2 is locked" in out, out[-1500:]
+        assert "ui launch tutorial mission00 (sligB)" in out and "--play-mission campaign/default/cam_TUTORIAL_01.bres" in out
+        assert "ui host screen vsc_tut closed" in out and "ui host screen vsc_tut returned" in out, out[-1500:]
+
+
+def test_hud_kill_log_matches_clone():
+    # HUD.MessageLogSet.Text (docs/NATIVE_UI_REQUESTS_1_5.md section 2): defeats as TXHML00001 with names coloured by
+    # the recovered rule (own name f0f020, own team 2dc6ff, other team ff5c5c), last five lines, as the clone's log
+    # (v3_match_06: "Frank. has defeated Michiru.!" with blue / red names at the left, y ~ 215-320).
+    with tempfile.TemporaryDirectory() as tmp:
+        out, px = shot(DATA / "stage/mini/sligB.bres", "--play", "--class", "warrior", "--countdown", "0", "--allies", "4", "--opponents", "5",
+                       "--test-match", "300", size="1280x720")
+    lines = re.findall(r"^log: (.*)$", out, re.M)
+    defeats = [l for l in lines if "has defeated" in l]
+    assert defeats, out[-1500:]
+    assert re.fullmatch(r'<font color="#(2dc6ff|ff5c5c|f0f020)">[^<]+</font> has defeated '
+                        r'<font color="#(2dc6ff|ff5c5c|f0f020)">[^<]+</font>!', defeats[-1]), defeats[-1]
+    blue = sum(1 for y in range(205, 330) for x in range(40, 300)
+               if px[y * 1280 + x][2] > 200 and px[y * 1280 + x][0] < 120 and px[y * 1280 + x][1] > 150)
+    red = sum(1 for y in range(205, 330) for x in range(40, 300)
+              if px[y * 1280 + x][0] > 220 and px[y * 1280 + x][1] < 130 and px[y * 1280 + x][2] < 130)
+    assert blue > 50 and red > 50, (blue, red)
+
+
+def test_hud_skill_panel_matches_clone():
+    # HUD.SkillSet_mouse driven from the learned skills (docs/NATIVE_UI_REQUESTS_1_5.md section 1, HUD contract
+    # C05250 / C016D0): rows by the native selector mapping (A -> skill3_* left, B -> skill2_*, team -> skill1_*
+    # right), icon frames (Smash 2, Stone 6 verified; 1 = empty slot), the cursor on A1, cells on their steady frame.
+    # Against the clone's Lv1 Warrior panel (v3_match_06): the Smash and Stone cells match pixel for pixel.
+    from PIL import Image, ImageChops, ImageStat
+    out, px = shot(DATA / "stage/mini/sligB.bres", "--play", "--class", "warrior", "--countdown", "0",
+                   "--test-match", "120", size="1280x720")
+    assert re.search(r"hud: .* skills Smash#2\(1\.00\) \| Stone#6\(1\.00\) \|$", out, re.M), out[-1500:]
+    ours = Image.new("RGB", (1280, 720))
+    ours.putdata(px)
+    clone = Image.open(CLONE / "v3_match_06.png").convert("RGB")
+    diff = lambda x: sum(ImageStat.Stat(ImageChops.difference(ours.crop((x + 8, 638, x + 38, 668)),
+                                                              clone.crop((x + 8, 638, x + 38, 668)))).mean) / 3
+    assert diff(665) < 4 and diff(835) < 4, (diff(665), diff(835))  # A1 Smash (with the cursor), B1 Stone
+    for x in (713, 761, 883, 931, 1000, 1048, 1096):  # empty slots: frame 1 over the scene (translucent)
+        assert diff(x) < 30, (x, diff(x))
+
+
+def test_select_screen_on_native_proxies():
+    # Respawn / class select (docs/NATIVE_UI_REQUESTS_1_5.md section 5): UI_Select/Select.sgfx with _root.fromApp set
+    # (the movie's debug sample mode off) and host methods on its Data.Core / State.Protocol.* proxy_ objects; started
+    # with core.process(new State.ToFirstSortie(true)). The movie must take its data from the proxies (charas with our
+    # names, the clock from gameTime), run its state machine to JobSet after the createModels callback, and move on
+    # with input: Right -> Cleric (renderModel(1, 0)), Enter -> set page (setName), Enter -> tower page.
+    out, px = shot("--ui", "movie", "--movie", "UI_Select.bres#Select.sgfx", "--select-screen", "first",
+                   "--movie-advance", "90", size="1280x720")
+    assert "degug = false" in out and "as2 0 errors" in out.replace("movie: as2 0 errors", "as2 0 errors"), out[-1500:]
+    for line in ("select proxy Data.Core.getCharaNum() -> 5", "select proxy Data.Core.requestChara([object], [object], 4)",
+                 "select callback Selected.createModels", "entry [State.Respown.Selected.JobSet.Job]",
+                 "select proxy State.Protocol.Core.gameTime() -> 600"):
+        assert line in out, (line, out[-2500:])
+    assert "chara fields:" in out and " tag_=" in out  # the movie's own chara shape
+    white = lambda x0, x1, y0, y1: sum(1 for y in range(y0, y1) for x in range(x0, x1) if min(px[y * 1280 + x]) > 215)
+    assert white(120, 230, 85, 105) > 30 and white(120, 230, 117, 137) > 30  # "Player", "Ricardo." rows (friend list)
+    assert white(990, 1080, 85, 105) > 30   # "Ryo." (enemy list)
+    assert white(800, 890, 140, 160) > 30   # the clock "10:00"
+    out, _ = shot("--ui", "movie", "--movie", "UI_Select.bres#Select.sgfx", "--select-screen", "first",
+                  "--movie-advance", "90", "--movie-input", "right,wait:20,enter,wait:60,enter,wait:60", size="320x180")
+    assert "select proxy State.Protocol.Selected.renderModel(1, 0, [object])" in out, out[-2000:]
+    assert "select proxy State.Protocol.Selected.setName(1, 2)" in out, out[-2000:]
+    assert "entry [State.Respown.Selected.JobSet.Set]" in out, out[-2000:]
+
+
+def test_select_screen_on_live_death_and_respawn():
+    # The original respawn / class select in a match (docs/NATIVE_UI_REQUESTS_1_5.md section 5, live data): the
+    # player dies, UI_Select opens over the match (State.ToRespown) with the live roster, clock and buildings; the
+    # movie's own death countdown runs on respownTime, then class select (Right = Cleric types), set page (setName:
+    # TXSTN20000 / TXSTN20001 "Cleric" / "Engineer"), tower page (the stage map via img://minimap_), Enter = sortie.
+    # The game rebuilds the player as a cleric (level / scores kept) and respawns it at the chosen building.
+    from PIL import Image
+    with tempfile.TemporaryDirectory() as tmp:
+        keys = ("wait:330,shot:class,right,wait:20,enter,wait:40,shot:set,enter,wait:40,shot:tower,right,wait:20,"
+                "enter,wait:40")
+        r = run(DATA / "stage/mini/sligB.bres", "--play", "--class", "warrior", "--countdown", "0", "--allies", "4",
+                "--opponents", "4", "--test-select", keys, "--size", "1280x720", "--screenshot", Path(tmp) / "end.bmp")
+        out = r.stdout
+        assert r.returncode == 0, out[-2000:] + r.stderr
+        shots = {k: list(Image.open(Path(tmp) / f"{k}.bmp").convert("RGB").getdata()) for k in ("class", "set", "tower")}
+    assert "select open (respawn)" in out, out[-2000:]
+    assert re.search(r"select sortie: toSortie job 1 set 0 tower \w+", out), out[-2000:]
+    assert "class change: Player warrior -> cleric (Lvl1)" in out and re.search(r"Player respawned at \w+", out), out[-2000:]
+    assert "test-select: respawned after" in out
+    # Class previews (renderModel): each class model rendered alone into a 512 px image, served as img://class_<cls>.
+    for cls in ("warrior", "cleric"):
+        m = re.search(rf"select preview {cls}: 512x512, (\d+) covered pixels", out)
+        assert m and int(m.group(1)) > 10000, (cls, out[-1500:])
+    assert re.search(r"^hud: hp 65/65 .* skills Healing#10", out, re.M), out[-1500:]  # cleric stats and icon (native frame)
+    white = lambda px, x0, x1, y0, y1: sum(1 for y in range(y0, y1) for x in range(x0, x1) if min(px[y * 1280 + x]) > 215)
+    assert white(shots["class"], 140, 260, 85, 105) > 30, "roster row (Player) missing"
+    assert white(shots["class"], 820, 900, 140, 160) > 20, "live clock missing"
+    assert white(shots["set"], 300, 560, 575, 600) > 40 or white(shots["set"], 200, 900, 560, 600) > 40
+    # The tower page shows the stage map (pale snow-white island on the map panel) where the panel was dark before.
+    pale = sum(1 for y in range(150, 520, 3) for x in range(420, 1240, 3)
+               if min(shots["tower"][y * 1280 + x]) > 180)
+    assert pale > 300, pale
+
+
+def test_hud_message_log_events():
+    # HUD.MessageLogSet as the clone's log (v3_match_*: defeats, "Tower 1 has been built!", "Your allies are nearing
+    # the enemy castle!", "X died from a suicidal act!"): Game::LogLines from the TXHML templates over a full match.
+    out, _ = shot(DATA / "stage/mini/sligB.bres", "--play", "--class", "warrior", "--countdown", "0", "--allies", "4",
+                  "--opponents", "4", "--test-match", "900", "--test-match-log", "900", size="320x180")
+    lines = re.findall(r"^log: (.*)$", out, re.M)
+    want = [r'<font color="#(2dc6ff|ff5c5c|f0f020)">[^<]+</font> has defeated <font color="#(2dc6ff|ff5c5c|f0f020)">[^<]+</font>!',
+            r"Tower \d has been built!",
+            r"(Tower \d has been destroyed!|Tower \d is under attack!|The enemy approaches your castle!|"
+            r"Your allies are nearing the enemy castle!|Attacking the enemy castle!|Your castle is under siege!)"]
+    for w in want:
+        assert any(re.fullmatch(w, l) for l in lines), (w, lines[-10:])
+    assert "hud killlog: " in out
+    # The time messages, deterministic without bots (the match runs its full 900 s; tower counts level).
+    out, _ = shot(DATA / "stage/mini/sligB.bres", "--play", "--countdown", "0", "--allies", "0", "--opponents", "0",
+                  "--test-match", "900", "--test-match-log", "900", size="160x90")
+    lines = re.findall(r"^log: (.*)$", out, re.M)
+    assert "5 minutes left!" in lines and "1 minute left! Head-to-head!" in lines, lines
+
+
+def test_hud_learning_roulette():
+    # A skill learned in the match spins its cell (C02120 state 1, data UI_common rouletteSlot_ / HUD_Common): the
+    # slot "Warrior<category><column>" cycles its items' icons (native icon frames), then lands on the learned icon.
+    from PIL import Image
+    with tempfile.TemporaryDirectory() as tmp:
+        r = run(DATA / "stage/mini/sligB.bres", "--play", "--class", "warrior", "--countdown", "0", "--opponents", "0",
+                "--test-levelup", "2", "--size", "1280x720", "--screenshot", Path(tmp) / "end.bmp")
+        out = r.stdout
+        mid = list(Image.open(Path(tmp) / "roulette_mid.bmp").convert("RGB").getdata())
+        end = list(Image.open(Path(tmp) / "end.bmp").convert("RGB").getdata())
+    assert r.returncode == 0, out[-1500:]
+    rolls = re.findall(r"^hud roulette: (Warrior\d\d) cell (\d_\d), (\d+) items, ([\d.]+) s$", out, re.M)
+    assert len(rolls) == 2, out[-1500:]
+    assert rolls[0][:2] == ("Warrior01", "3_2") and rolls[1][:2] == ("Warrior11", "2_2"), rolls  # ChargeAttack, Roar
+    assert all(0.58 <= float(t) <= 0.67 for *_, t in rolls)  # (35 + 0..5) / 60 s
+    assert re.search(r"skills Smash#2\(1\.00\) ChargeAttack#4\(1\.00\) \| Stone#6\(1\.00\) Roar#7\(1\.00\) \|", out)
+    cell = lambda px: [px[y * 1280 + x] for y in range(638, 668) for x in range(891, 921)]  # B2 (skill2_2) icon
+    assert cell(mid) != cell(end)  # mid-roll shows another icon than the landed one
+
+
+def test_ui_menu_backdrop():
+    # UI_menu_bg.bres#menu_bg.sgfx draws behind the flow (scene 0, lightA: the clone's castle-gate scene). Its DDS
+    # files are larger than the declared images, so bitmap fills scale by declared/stored size (else 1.6x zoom).
+    out, px = shot("--ui", "flow", "--flow-scene", "vsc_mainmenu", "--movie-advance", "60", size="1280x720")
+    assert "menu backdrop: UI_menu_bg scene 0 (lightA)" in out, out[:1500]
+    sky = [px[y * 1280 + x] for y in range(20, 60) for x in range(1150, 1270)]  # blue sky top right
+    assert sum(1 for p in sky if p[2] > 180 and p[2] > p[0] + 40) > len(sky) * 0.6
+    grass = [px[y * 1280 + x] for y in range(600, 640) for x in range(700, 1200)]  # field in front of the gate
+    assert sum(1 for p in grass if p[1] > p[0] + 20 and p[1] > p[2] + 20) > len(grass) * 0.6
+    out, px2 = shot("--ui", "flow", "--flow-scene", "vsc_mainmenu", "--menu-bg", "-1", "--movie-advance", "60",
+                    size="1280x720")
+    assert "menu backdrop" not in out and sum(1 for i in range(0, len(px), 97) if px[i] != px2[i]) > 1000
+
+
+def test_ui_clone_profile_keyhelp_adjust():
+    # Happy Clone comparison profile: a MEASURED APPROXIMATION (+48 movie units at 1280x720), not recovered behaviour.
+    # Baseline unchanged; the shift is applied through the parent transform (keyhelp _xscale 101.5625 -> 47.26 local
+    # units), re-derived from the unadjusted position each frame (no accumulation), and its row matches the clone's
+    # c_main2.png row within 6 px (clone: 724..1144).
+    def keyhelp_x(*extra, frames="60"):
+        out, _ = shot("--ui", "flow", "--flow-scene", "vsc_mainmenu", "--movie-advance", frames, *extra, "--movie-get",
+                      "menu.keyhelp.keyHelp._x", size="320x180")
+        return float(re.search(r"menu\.keyhelp\.keyHelp\._x = ([-\d.]+)", out).group(1)), out
+    base, out = keyhelp_x()
+    assert "key-help adjust" not in out
+    adj, out = keyhelp_x("--profile", "clone")
+    assert "key-help adjust: +48 movie units (profile clone; measured approximation, not recovered)" in out, out[-800:]
+    assert abs((adj - base) * 1.015625 - 48) < 0.01, (base, adj)
+    assert keyhelp_x("--profile", "clone", frames="300")[0] == adj  # stable over time
+    assert abs(keyhelp_x("--keyhelp-adjust", "10")[0] - base - 10 / 1.015625) < 0.01
+    _, px = shot("--ui", "flow", "--flow-scene", "vsc_mainmenu", "--movie-advance", "60", "--profile", "clone",
+                 size="1280x720")
+    xs = [x for x in range(560, 1280) if sum(1 for y in range(652, 676) if min(px[y * 1280 + x]) > 185) >= 2]
+    assert abs(min(xs) - 724) <= 6 and abs(max(xs) - 1144) <= 6, (min(xs), max(xs))
+
+
+def test_ui_flow_uses_native_controller_contract():
+    # MenuFlow and MenuController share one routing / movie-call contract: setup, button, help and notice calls go
+    # through the recovered native wrappers (exact value types and side calls); other calls use the same movie object
+    # and log format; SceneModeState is polled every frame.
+    fixture = ROOT / "src/tests/fixtures/menu_content_2026-11-01.json"
+    out, _ = shot("--ui", "flow", "--flow-scene", "vsc_mainmenu", "--menu-content", fixture, "--movie-advance", "30",
+                  size="320x180")
+    # 0xDBC550: second value is a Number (buttons > 0), then setListTitleString("", "", "") for list type -1.
+    # dispNews is on here because the fixture supplies news text for this menu (hasNews_).
+    assert "ui call setupMenu(-1, 1, true, true, false, true, false, false, false)\n" in out, out[-2500:]
+    assert out.index("ui call setupMenu(") < out.index("ui call setListTitleString(, , )") < out.index("setTitleString(")
+    # 0xDBEA20 then 0xDBE5B0: setNoticeString, setKanbanSw(1), setKanban2Sw(0) for type 0 (native order).
+    assert ("ui call setNoticePictNum(-1)\nui call setNoticeString(Local test notice, 0)\nui call setKanbanSw(1)\n"
+            "ui call setKanban2Sw(0)\nui call dispKanban(true)") in out, out[-2500:]
+    assert "ui scene mode state: not sentinel" in out and "ui call setHelpString(" not in out  # mainWif: no help
+    out, _ = shot("--ui", "flow", "--movie-advance", "10", size="320x180")
+    assert "ui call setTitleButtonName($TXMTI00001)\nui call setupTitle()" in out, out[-1500:]
+
+
+def test_ui_local_menu_content():
+    # Service-populated panels stay hidden offline; a local, dated fixture (not live content) exercises the movie's own
+    # news ticker (setNewsString) and signboard (dispKanban / setKanbanSw + text fields).
+    out, _ = shot("--ui", "flow", "--flow-scene", "vsc_mainmenu", "--movie-advance", "30", size="320x180")
+    assert "setNewsString" not in out and "dispKanban" not in out
+    fixture = ROOT / "src/tests/fixtures/menu_content_2026-11-01.json"
+    out, px = shot("--ui", "flow", "--flow-scene", "vsc_mainmenu", "--menu-content", fixture, "--movie-advance", "90",
+                   "--movie-get", "menu.kanban.notice_set.textfield.text", size="1280x720")
+    assert "offline fixture, not live content" in out and "ui call dispKanban(true)" in out, out[-1500:]
+    assert "ui call setNewsString(Local test news: offline build, no live service connected., 20)" in out
+    assert "ui call setNoticeString(Local test notice, 0)" in out and "notice_set.textfield.text = Local test notice" in out
+    panel = [px[y * 1280 + x] for y in range(380, 560) for x in range(640, 1100)]  # signboard's white body
+    assert sum(1 for p in panel if min(p) > 235) > len(panel) * 0.6
+    with tempfile.TemporaryDirectory() as tmp:  # type 1: the alternate kanban2 panel carries the text
+        f = Path(tmp) / "content.json"
+        f.write_text('{"snapshot": "type-1 check", "kanban": {"text": "Notice type 1", "type": 1}}', encoding="utf-8")
+        out, _ = shot("--ui", "flow", "--flow-scene", "vsc_mainmenu", "--menu-content", f, "--movie-advance", "90",
+                      "--movie-get", "menu.kanban.notice_set.kanban2._visible", "--movie-get",
+                      "menu.kanban.notice_set.kanban2.textfield.text", size="320x180")
+    assert "kanban2._visible = true" in out and "kanban2.textfield.text = Notice type 1" in out, out[-600:]
+
+
+def test_save_profile_loadout_changes_model_and_stats():
+    # Offline save profile (Dress-Up's data): items are granted and equipped through the game's own checks (class
+    # flag, slot type, ownership, shipped model) and a later process's match uses the loadout for the model parts and
+    # the item stats. Without a loadout the starting set (ItemSetting EquipmentSet01) is used.
+    with tempfile.TemporaryDirectory() as tmp:
+        save = Path(tmp) / "profile.json"
+        r = run("--save-file", save, "--class", "warrior", "--equip", "weapon=ITEM_WEPON_0070")
+        assert r.returncode == 1 and "rejected: not owned (inventory)" in r.stdout, r.stdout
+        r = run("--save-file", save, "--class", "warrior", "--grant", "ITEM_WEPON_0070", "--grant", "ITEM_HEAD_0170",
+                "--grant", "ITEM_HEAD_0070", "--grant", "ITEM_WEPON_1560", "--equip", "weapon=ITEM_WEPON_0070",
+                "--equip", "head=ITEM_HEAD_0170", "--equip", "head=ITEM_HEAD_0070", "--equip", "weapon=ITEM_WEPON_1560",
+                "--equip", "body=ITEM_HEAD_0170")
+        assert "warrior weapon=ITEM_WEPON_0070 equipped" in r.stdout and "head=ITEM_HEAD_0170 equipped" in r.stdout
+        assert "head=ITEM_HEAD_0070 rejected: model dmet101 is not in Data/character" in r.stdout  # absent DLC part
+        assert "weapon=ITEM_WEPON_1560 rejected: not equipable by warrior (WarriorEquip)" in r.stdout
+        assert "body=ITEM_HEAD_0170 rejected: item type HELMET does not fit slot body" in r.stdout, r.stdout
+        saved = json.loads(save.read_text(encoding="utf-8"))
+        assert catalog_loadout(saved, "warrior") == {"weapon": "ITEM_WEPON_0070", "head": "ITEM_HEAD_0170"}, saved
+        play = (DATA / "stage/mini/sligB.bres", "--play", "--class", "warrior", "--countdown", "0", "--test-match", "1")
+        out, _ = shot(*play, "--save-file", save, size="160x120")
+        assert "play: loadout weapon=ITEM_WEPON_0070 (Sword of Darkness)" in out, out[-1500:]
+        assert "Player items: attack +318," in out and "head cmet001" in out and "weapon cwea001" in out, out[-1500:]
+        out, _ = shot(*play, "--save-file", Path(tmp) / "absent.json", size="160x120")
+        assert "Player items: attack +50," in out and "head cmet011" in out and "weapon cwea000" in out, out[-1500:]
+
+
+def catalog_loadout(saved, cls):
+    """A version-2 save's loadout for `cls` as slot -> catalog id (loadouts name owned-instance uids)."""
+    assert saved["version"] == 2, saved
+    by_uid = {it["uid"]: it["id"] for it in saved["items"]}
+    return {slot: by_uid[uid] for slot, uid in saved["loadouts"].get(cls, {}).items()}
+
+
+def test_save_profile_owned_instances_and_v1_migration():
+    # Version 2 keeps owned item instances (uid, catalog id, level, exp, limitBreak) apart from the catalog, so two
+    # copies of one sword are distinct and loadouts name instances. A version-1 save (catalog id -> level, loadouts by
+    # catalog id) migrates: one instance per item, loadouts re-pointed, settings kept, the old file kept as .v1.bak.
+    with tempfile.TemporaryDirectory() as tmp:
+        save = Path(tmp) / "profile.json"
+        v1 = ('{"version": 1, "inventory": {"ITEM_WEPON_0070": 3, "ITEM_HEAD_0170": 1}, "loadouts": {"warrior": '
+              '{"weapon": "ITEM_WEPON_0070", "head": "ITEM_HEAD_0170", "shield": "ITEM_SHIELD_9999"}}, '
+              '"settings": {"BGMVolume": 7}}')
+        save.write_text(v1, encoding="utf-8")
+        r = run("--save-file", save, "--class", "warrior", "--grant", "ITEM_WEPON_0070:5")
+        assert r.returncode == 0, r.stdout
+        assert "save: migrated v1 profile: 2 items -> instances, 2 loadout slots kept" in r.stdout, r.stdout
+        assert "save: v1 warrior shield=ITEM_SHIELD_9999 is not owned; slot cleared" in r.stdout, r.stdout
+        assert (Path(tmp) / "profile.json.v1.bak").read_text(encoding="utf-8") == v1
+        saved = json.loads(save.read_text(encoding="utf-8"))
+        swords = [it for it in saved["items"] if it["id"] == "ITEM_WEPON_0070"]
+        assert sorted(it["level"] for it in swords) == [3, 5], saved  # two distinct copies
+        assert len({it["uid"] for it in saved["items"]}) == len(saved["items"]) == 3, saved
+        old = next(it["uid"] for it in swords if it["level"] == 3)
+        new = next(it["uid"] for it in swords if it["level"] == 5)
+        assert saved["loadouts"]["warrior"]["weapon"] == old, saved  # migrated loadout kept on the migrated copy
+        assert catalog_loadout(saved, "warrior") == {"weapon": "ITEM_WEPON_0070", "head": "ITEM_HEAD_0170"}
+        assert saved["settings"]["BGMVolume"] == 7 and saved["nextUid"] == 4, saved
+
+        # Equip one specific copy by instance; a stale instance id is rejected and changes nothing.
+        r = run("--save-file", save, "--class", "warrior", "--equip", f"weapon={new}")
+        assert r.returncode == 0 and f"weapon={new} equipped (instance {new}, ITEM_WEPON_0070 level 5)" in r.stdout, r.stdout
+        r = run("--save-file", save, "--class", "warrior", "--equip", "weapon=u999")
+        assert r.returncode == 1 and "rejected: no such owned instance (stale handle)" in r.stdout, r.stdout
+        saved = json.loads(save.read_text(encoding="utf-8"))
+        assert saved["loadouts"]["warrior"]["weapon"] == new, saved
+        out, _ = shot(DATA / "stage/mini/sligB.bres", "--play", "--class", "warrior", "--countdown", "0",
+                      "--test-match", "1", "--save-file", save, size="160x120")
+        assert "play: loadout weapon=ITEM_WEPON_0070 (Sword of Darkness)" in out and "weapon cwea001" in out, out[-1500:]
+
+        # A loadout naming an instance that is gone (edited file) clears that slot; uids are never reused.
+        saved["items"] = [it for it in saved["items"] if it["uid"] != new]
+        save.write_text(json.dumps(saved), encoding="utf-8")
+        r = run("--save-file", save, "--class", "warrior", "--grant", "ITEM_HEAD_0170")
+        assert f"save: warrior weapon names missing instance {new}; slot cleared" in r.stdout, r.stdout
+        assert "as u4, level 1" in r.stdout, r.stdout
+        saved = json.loads(save.read_text(encoding="utf-8"))
+        assert "weapon" not in saved["loadouts"]["warrior"] and saved["nextUid"] == 5, saved
+
+        # A newer version than this build is refused and left untouched.
+        newer = '{"version": 3, "items": []}'
+        save.write_text(newer, encoding="utf-8")
+        r = run("--save-file", save, "--class", "warrior", "--grant", "ITEM_HEAD_0170")
+        assert r.returncode == 1 and "is newer than this build (2)" in r.stdout, r.stdout
+        assert save.read_text(encoding="utf-8") == newer
+
+
+def test_ui_dressup_inventory_movie_from_flow():
+    # Play -> Dress-Up & Power-Up (vsc_cus) opens the original UI_Item_Equipment movie as a host screen. Its own tab
+    # clips call the recovered root callback getTabInfo, answered from the save profile via addItemTab
+    # (docs/DRESSUP_NATIVE_CONTRACT.md). Grid input, thumbnails, stats panel and mannequin are not wired yet.
+    with tempfile.TemporaryDirectory() as tmp:
+        save = Path(tmp) / "profile.json"
+        run("--save-file", save, "--class", "warrior", "--grant", "ITEM_WEPON_0070", "--grant", "ITEM_HEAD_0170")
+        out, px = shot("--ui", "flow", "--flow-scene", "vsc_gameplay", "--save-file", save, "--movie-advance", "30",
+                       "--movie-input", "down,down,down,down,down,down,wait:10,enter,wait:90", size="1280x720")
+    assert "ui host screen vsc_cus (from gamePlay)" in out and "as2 trace: from WINDOWS" in out, out[-2500:]
+    assert "dressup: started warrior (jobStyle 0, profileIndex 0, set 0)" in out
+    for tab, n in (("rightHand", 3), ("leftHand", 2), ("body", 1), ("head", 2), ("accessory", 0)):
+        assert f"dressup: tab {tab}: {n} items, 5 rows" in out, (tab, out[-2500:])
+    assert "as2 0 errors" in out
+    title = [px[y * 1280 + x] for y in range(50, 80) for x in range(70, 300)]  # "Class & Equipment" (orange)
+    assert sum(1 for p in title if p[0] > 220 and 120 < p[1] < 190 and p[2] < 60) > 150
+    # Real input on the original grid: component parameters (PlaceObject clip actions) register the part tabs, the
+    # Scaleform focus loop (numFocusGroups x numControllers) focuses the list, slotMaxNum sizes the element pool and
+    # Rectangle.top/left index the rows. Right, right, confirm equips the third weapon (Sword of Darkness).
+    with tempfile.TemporaryDirectory() as tmp:
+        save = Path(tmp) / "profile.json"
+        run("--save-file", save, "--class", "warrior", "--grant", "ITEM_WEPON_0070", "--grant", "ITEM_HEAD_0170")
+        out, px = shot("--ui", "flow", "--flow-scene", "vsc_gameplay", "--save-file", save, "--movie-advance", "30",
+                       "--movie-input", "down,down,down,down,down,down,wait:10,enter,wait:120,right,right,wait:10,"
+                       "enter,wait:30", "--movie-get", "host:inventory.tabList.itemTab", size="1280x720")
+    assert "input: right down -> focus inventory.tabList.list (host vsc_cus)" in out, out[-2500:]
+    assert "dressup: equipItem weapon=ITEM_WEPON_0070 (Sword of Darkness), unsaved" in out, out[-2500:]
+    assert "host:inventory.tabList.itemTab = [Gemini.ItemEquipment.ItemTab rightHand]" in out
+    counter = [px[y * 1280 + x] for y in range(236, 256) for x in range(555, 650)]  # "20 / 1024", not "undefined"
+    assert sum(1 for p in counter if min(p) > 200) > 60
+
+
+def test_ui_dressup_equip_save_return_and_match():
+    # End to end on the original screens, real input only: Play -> Dress-Up (UI_Item_Equipment), equip Sword of
+    # Darkness from the grid, Esc -> the movie's own Yes/No caution dialog (waitConfirm), Enter = Yes -> save
+    # (atomic JSON) -> completeSaved -> finishExit -> ending -> end event -> close -> the flow's Play menu again.
+    # A later process's match then uses the saved weapon (model + stats).
+    with tempfile.TemporaryDirectory() as tmp:
+        save = Path(tmp) / "profile.json"
+        run("--save-file", save, "--class", "warrior", "--grant", "ITEM_WEPON_0070", "--grant", "ITEM_HEAD_0170")
+        out, _ = shot("--ui", "flow", "--flow-scene", "vsc_gameplay", "--save-file", save, "--movie-advance", "30",
+                      "--movie-input", "down,down,down,down,down,down,wait:10,enter,wait:120,right,right,wait:10,"
+                      "enter,wait:30,esc,wait:40,enter,wait:150", size="640x360")
+        for line in ("dressup: equipItem weapon=ITEM_WEPON_0070 (Sword of Darkness), unsaved",
+                     "SE_SYS_WARNING_DIALOG", "dressup: saved ", "dressup: completeSaved", "dressup: close",
+                     "ui host screen vsc_cus closed", "ui host screen vsc_cus returned"):
+            assert line in out, (line, out[-3000:])
+        assert out.index("dressup: saved ") < out.index("dressup: completeSaved") < out.index("dressup: close")
+        tail = out[out.index("ui host screen vsc_cus returned"):]
+        assert "ui open gamePlay" in tail and "ui select gamePlay 6 $TXMMA00004" in tail, tail[:1500]
+        assert catalog_loadout(json.loads(save.read_text(encoding="utf-8")), "warrior") == {"weapon": "ITEM_WEPON_0070"}
+        out, _ = shot(DATA / "stage/mini/sligB.bres", "--play", "--class", "warrior", "--countdown", "0",
+                      "--test-match", "1", "--save-file", save, size="160x120")
+        assert "play: loadout weapon=ITEM_WEPON_0070 (Sword of Darkness)" in out and "weapon cwea001" in out, out[-1500:]
+
+
+def test_ui_options_change_save_return_and_match():
+    # Main Menu -> Help & Options (vsc_hel) opens the original UI_option movie (_global.startup("menu")). Settings:
+    # Music Volume left x2 (slider 10 -> 8, settingData.setBGMVolume live), Exit -> confirmLeave -> the movie's own
+    # Yes/No dialog -> Yes -> _root.save -> saveComplete -> options menu; Esc -> close -> the flow's main menu.
+    # A later match reads the saved volume (BGM gain 0.8).
+    with tempfile.TemporaryDirectory() as tmp:
+        save = Path(tmp) / "profile.json"
+        out, _ = shot("--ui", "flow", "--flow-scene", "vsc_mainmenu", "--save-file", save, "--movie-advance", "30",
+                      "--movie-input", "down,down,down,down,wait:10,enter,wait:90,enter,wait:60,down,wait:10,left,"
+                      "wait:10,left,wait:10,down,down,down,down,down,wait:10,enter,wait:60,enter,wait:200,esc,wait:150",
+                      size="640x360")
+        for line in ("options: started (startup menu)", "options: BGMVolume = 9 (unsaved)",
+                     "options: BGMVolume = 8 (unsaved)", "options: confirmLeave: dialog", "SE_SYS_WARNING_DIALOG",
+                     "options: confirmLeave: yes", "options: saved ", "options: save complete", "options: close",
+                     "ui host screen vsc_hel closed", "ui host screen vsc_hel returned"):
+            assert line in out, (line, out[-3000:])
+        assert "ui open mainWif" in out[out.index("ui host screen vsc_hel returned"):]
+        assert json.loads(save.read_text(encoding="utf-8"))["settings"]["BGMVolume"] == 8
+        out, _ = shot(DATA / "stage/mini/sligB.bres", "--play", "--class", "warrior", "--countdown", "0",
+                      "--test-match", "1", "--save-file", save, size="160x120")
+        assert "play: settings BGM 0.8, SE 1.0, voice 1.0, camera reverse 0" in out, out[-1500:]
+
+
+def _shot_env(env, *args, size):
+    import os
+    saved = {k: os.environ.get(k) for k in env}
+    os.environ.update(env)
+    try:
+        return shot(*args, size=size)
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def test_ui_nine_slice_and_color_transforms():
+    # DefineScalingGrid on a scaled sprite keeps its corners at authored size. Vector shapes are sliced by mapping
+    # their outlines; bitmap-filled shapes are drawn once per grid cell with the cell's affine transform (GFx slices
+    # bitmap fills; INFERRED, see docs). HW_NO_SCALE9_BITMAP draws the old stretched bitmap for comparison.
+    sel = ("--ui", "movie", "--movie", "UI_Select.bres#Select.sgfx", "--movie-advance", "120")
+    out, on = shot(*sel, size="1280x720")
+    assert "ui nine-slice shapes drawn: 0 vector, 1 bitmap" in out, out[-600:]
+    out, off = _shot_env({"HW_NO_SCALE9_BITMAP": "1"}, *sel, size="1280x720")
+    assert "1 vector, 0 bitmap" in out, out[-600:]  # the old path: outline-mapped, bitmap fill stretched
+    orange = lambda p: p[0] > 180 and 50 < p[1] < 170 and p[2] < 90
+    # The class panel frame (117x102 px bitmap, 28.5 px corners, scaled ~4.5x): its orange border keeps its
+    # authored ~1-2 px thickness at the frame edge instead of being stretched to ~6 px.
+    sliced = [x for x in range(360, 520) if orange(on[320 * 1280 + x])]
+    stretched = [x for x in range(360, 520) if orange(off[320 * 1280 + x])]
+    assert 1 <= len(sliced) <= 3 and len(stretched) >= 5 and sliced[0] < stretched[0], (sliced, stretched)
+
+    # Inventory scrollbar: one vector and one bitmap grid shape; the thumb's rounded cap keeps its authored height.
+    inv = ("--ui", "movie", "--movie", "UI_Item_Equipment.bres#Item_Equipment.sgfx", "--movie-advance", "120")
+    out, on = shot(*inv, size="1280x720")
+    assert "ui nine-slice shapes drawn: 1 vector, 1 bitmap" in out, out[-600:]
+    out, off = _shot_env({"HW_NO_SCALE9_BITMAP": "1"}, *inv, size="1280x720")
+
+    def cap_rows(px):  # rows from the thumb's top until it reaches full width
+        widths = [sum(1 for x in range(605, 627) if orange(px[y * 1280 + x])) for y in range(280, 385)]
+        rows = [w for w in widths if w]
+        return next(i for i, w in enumerate(rows) if w == max(rows))
+    assert cap_rows(on) < cap_rows(off), (cap_rows(on), cap_rows(off))
+
+    # Colour transforms (PlaceObject cxform, tinted bitmaps): the main menu backdrop's tinted layers, against a Happy
+    # Clone series (v3_menu_00..23.png, 4 s apart, 2026-11-02). Each clone frame is compared with our frame 450, its
+    # best phase match: over the pixels the tints change (live news panels, menu and key help masked), tinted is
+    # closer than untinted (HW_NO_CXFORM) for every clone frame (measured: about 17-19 vs 27-29 mean abs error).
+    import numpy as np
+    from PIL import Image
+    mm = ("--ui", "flow", "--flow-scene", "vsc_mainmenu", "--movie-advance", "450")
+    out, on = shot(*mm, size="1280x720")
+    m = re.search(r"colour-transformed bitmaps: (\d+)", out)
+    assert m and int(m.group(1)) >= 3, out[-600:]
+    out, off = _shot_env({"HW_NO_CXFORM": "1"}, *mm, size="1280x720")
+    assert "colour-transformed bitmaps: 0" in out
+    on = np.array(on, dtype=np.int16).reshape(720, 1280, 3)
+    off = np.array(off, dtype=np.int16).reshape(720, 1280, 3)
+    mask = np.abs(on - off).max(2) > 16
+    mask[60:590, 605:1130] = False  # live news panels (ours: local fixture)
+    mask[100:430, 60:540] = False   # menu buttons
+    mask[0:110, 0:490] = False      # title bar
+    mask[635:, :] = False           # key-help bar
+    assert mask.sum() > 5000, int(mask.sum())
+    errs = []
+    for f in sorted((CLONE).glob("v3_menu_*.png")):
+        c = np.asarray(Image.open(f).convert("RGB"), dtype=np.int16)
+        errs.append((float(np.abs(on - c).mean(2)[mask].mean()), float(np.abs(off - c).mean(2)[mask].mean())))
+    assert len(errs) == 24, len(errs)
+    assert all(a < b - 5 for a, b in errs), errs
+    assert min(a for a, _ in errs) < 22, errs
+
+
+def test_ui_no_literal_key_placeholders():
+    # Every string of the language (--movie-string '*'): [action] tokens expand through KeyboardCustomize ->
+    # KEYNAME_*. What is left after expansion is either a runtime data slot ([%1], [Item_set_name], [Player1GamerTag]
+    # ...), console pad tokens only in console tips (TXTIP*, which PC replaces with PXTIP*: the loading screen picks
+    # the override), or [camTurn] (one Controls row the original's page does not show; no field or alias for it in the
+    # executable: KEYBOARD_NATIVE_CONTRACT.md). The compiled fields (Codex) resolve the rest: [camUp] / [camDown]
+    # wheel, [skillChange_mouse] Space, [JoinTeamSkill] T, [move] the four directional keys (composite: ours).
+    out, _ = shot("--ui", "flow", "--flow-scene", "vsc_mainmenu", "--movie-advance", "2", "--movie-string", "*",
+                  size="320x180")
+    left = {m.group(1): m.group(2).split() for m in
+            re.finditer(r"^movie strings: token \[(.+?)\] left in \d+ strings: (.*?)( \.\.\.)?$", out, re.M)}
+    assert re.search(r"movie strings: 9333 keys, \d+ with \[tokens\]", out), out[-800:]
+    pad = {"A", "B", "X", "Y", "LB", "RB", "LT", "RT", "LS", "RS", "BACK", "START"}
+    unresolved = {"camTurn"}
+    assert not {"move", "camUp", "camDown", "JoinTeamSkill", "skillChange_mouse"} & set(left), left
+    assert left.get("camTurn") == ["CUSTOMIZE_38"], left.get("camTurn")
+    out3, _ = shot("--ui", "flow", "--flow-scene", "vsc_mainmenu", "--movie-advance", "2", "--movie-string",
+                   "PXHTH00002", "--movie-string", "PXHTH00005", "--movie-string", "CUSTOMIZE_46", size="320x180")
+    # Zoom keys from the account layer (the clone's X / C); skillChange_mouse keeps its compiled Space.
+    assert "PXHTH00002 = [ X ][ C ]" in out3 and "Hold down [ SPACE ] and click" in out3, out3[-600:]
+    assert "CUSTOMIZE_46 = [ T ]" in out3
+    for tok, keys in left.items():
+        if tok in pad:
+            assert all(k.startswith("TXTIP") for k in keys), (tok, keys)
+        elif tok in unresolved:
+            assert all(k.startswith(("CUSTOMIZE_", "PXHTH", "DXHTH", "DXTMA")) for k in keys), (tok, keys)
+    # Every console tip with a pad token has its PC replacement, which has none.
+    tips = sorted({k for t in pad if t in left for k in left[t]})
+    out2, _ = shot("--ui", "flow", "--flow-scene", "vsc_mainmenu", "--movie-advance", "2",
+                   *[a for k in tips for a in ("--movie-string", "PX" + k[2:])], size="320x180")
+    for k in tips:
+        line = next(l for l in out2.splitlines() if l.startswith(f"movie string PX{k[2:]} = "))
+        assert f"[PX{k[2:]}]" not in line and not re.search(r"\[(A|B|X|Y|LB|RB|LT|RT|LS|RS|BACK)\]", line), line
+    # Action tokens the PC strings use and the bindings know are all expanded: none of these may be left.
+    known = {"mapMenu", "attack", "shot", "gimmick", "specialAttack", "skillA", "skillB", "teamSkill", "skillChange",
+             "gameMenu", "voiceMacro", "camReset", "gimReload", "gimGetOff", "mouse1", "MOUSE1", "space"}
+    assert not known & set(left), known & set(left)
+
+
+CLONE = ROOT / "work/claude/goal/clone"  # Happy Clone (PC 1.70) captures, user-approved, read-only reference
+
+
+def _white_mask(px, box, width=1280):
+    x0, y0, x1, y1 = box
+    return [min(px[y * width + x]) > 200 for y in range(y0, y1) for x in range(x0, x1)]
+
+
+def _iou(a, b):
+    inter = sum(1 for x, y in zip(a, b) if x and y)
+    union = sum(1 for x, y in zip(a, b) if x or y)
+    return inter / union if union else 1.0
+
+
+def _clone_px(name):
+    from PIL import Image
+    return list(Image.open(CLONE / name).convert("RGB").getdata())
+
+
+_OPTIONS = ("--ui", "flow", "--flow-scene", "vsc_mainmenu", "--movie-advance", "30", "--movie-input")
+_TO_HELP = "down,down,down,down,wait:10,enter,wait:90"
+
+
+def test_ui_options_screens_match_clone():
+    # Help & Options against the PC original (Happy Clone captures v2_options.png / v2_controls.png, 2026-11-02):
+    # the menu has no "Save Game" (disableSaveButton, INFERRED from the capture), and the Controls page's key column
+    # matches for every key the data and the original agree on. Its CUSTOMIZE_nn rows resolve by binding-field index
+    # (34 = move left, 35 = move back), as the original shows them. Guard/Shoot, Default Angle, Map and Zoom In/Out
+    # differ by design: the original applies its launcher/account overlay (MOUSE2 / Q / TAB / X / C); we show the
+    # compiled + shipped-table layers (SPACE / MOUSE3 / M / wheel up / wheel down; KEYBOARD_NATIVE_CONTRACT.md).
+    with tempfile.TemporaryDirectory() as tmp:
+        save = Path(tmp) / "profile.json"
+        _, menu = shot(*_OPTIONS, _TO_HELP, "--save-file", save, size="1280x720")
+        _, ctl = shot(*_OPTIONS, _TO_HELP + ",down,down,wait:10,enter,wait:90", "--save-file", save, size="1280x720")
+    clone_menu, clone_ctl = _clone_px("v2_options.png"), _clone_px("v2_controls.png")
+    for y in (148, 227, 306, 385, 464):  # Settings, How to Play, Controls, Credits, Back (no Save Game row)
+        score = _iou(_white_mask(menu, (130, y - 18, 400, y + 18)), _white_mask(clone_menu, (130, y - 18, 400, y + 18)))
+        assert score > 0.2, (y, score)
+    same = {"W": (530, 228), "S": (530, 270), "A": (530, 312), "D": (530, 354), "MOUSE1": (530, 396), "T": (530, 438),
+            "E": (930, 228), "V": (930, 396), "ESC": (930, 438),
+            # The account layer, Happy Clone's bindings by default (user decision 2026-11-03): every row now matches.
+            "MOUSE2": (530, 480), "X": (930, 270), "C": (930, 312), "Q": (930, 354), "TAB": (930, 480)}
+    for key, (x, y) in same.items():
+        box = (x - 80, y - 14, x + 80, y + 14)
+        score = _iou(_white_mask(ctl, box), _white_mask(clone_ctl, box))
+        assert score > 0.15, (key, score)
+    # Key-help row (the movie's own Gemini.KeyHelp.State: Accept / Cancel). Was empty: option.sgfx's keyhelp import
+    # slot was already copied for dialog.swf, so the slot stayed undefined (now an alias, sgfx_link.cpp). With the
+    # Happy Clone profile's +48 key-help adjustment (accepted measured approximation) it lines up with the original.
+    with tempfile.TemporaryDirectory() as tmp:
+        out, kh = shot(*_OPTIONS, _TO_HELP, "--save-file", Path(tmp) / "p.json", "--profile", "clone", "--movie-get",
+                       "host:option.option_key.keyHelp.btn1.text1.style_select_textField.text", size="1280x720")
+    assert "keyHelp.btn1.text1.style_select_textField.text = #TXKBB00001" in out, out[-800:]
+    score = _iou(_white_mask(kh, (900, 645, 1180, 685)), _white_mask(clone_menu, (900, 645, 1180, 685)))
+    assert score > 0.15, score  # same text scores 0.16-0.47 on these captures; unadjusted (48 px off) it was 0.09
+
+
+def test_ui_dialog_layout_matches_clone():
+    # The Gemini MultiDialog (UI_dialog, imported into option.sgfx) lays itself out in populateUI: centred on the
+    # stage, frame = union of its cells + padding, nine-sliced bitmap frame. Fixed: with (clip) { _x = ... } wrote to
+    # the dialog instead of the clip, flash.geom.Point had no clone (every cell 0x0), the import linker dropped image
+    # id 0 (frame and buttons drew another movie's controller picture). Compared with the original's dialogs
+    # (v2_dialog_mission.png: frame x 296..982, 1-2 px border): ours is centred, about as wide, thin-bordered.
+    seq = (_TO_HELP + ",enter,wait:60,down,wait:10,left,wait:10,left,wait:10,down,down,down,down,down,wait:10,"
+           "enter,wait:30")
+    with tempfile.TemporaryDirectory() as tmp:
+        out, px = shot(*_OPTIONS, seq, "--save-file", Path(tmp) / "p.json", "--movie-get",
+                       "host:popup2.messageField.textField.text", "--movie-get", "host:popup2._x", size="1280x720")
+    assert "host:popup2.messageField.textField.text = $TXCDI00021" in out and "host:popup2._x = 640" in out, out[-800:]
+    orange = lambda p: p[0] > 170 and 50 < p[1] < 170 and p[2] < 90
+
+    def frame_edges(pixels, y=300):
+        xs = [x for x in range(150, 1130) if orange(pixels[y * 1280 + x])]
+        left = [x for x in xs if x < 450]  # outer thirds: the caution icon in the middle is orange too
+        right = [x for x in xs if x > 830]
+        return left[0], left[-1], right[0], right[-1]
+    l0, l1, r0, r1 = frame_edges(px)
+    c0, c1, d0, d1 = frame_edges(_clone_px("v2_dialog_mission.png"))
+    assert abs((l0 + r1) / 2 - 640) <= 3 and abs((c0 + d1) / 2 - 640) <= 3, (l0, r1, c0, d1)
+    assert l1 - l0 <= 3 and r1 - r0 <= 3, (l0, l1, r0, r1)  # thin border, as the original's
+    assert abs((r1 - l0) - (d1 - c0)) <= 40, (r1 - l0, d1 - c0)  # same width within 40 px (text width)
+    # Yes / No are the sword buttons (orange blade on Yes), not the controller picture (large white areas).
+    yes = [px[y * 1280 + x] for y in range(450, 500) for x in range(410, 610)]
+    assert sum(1 for p in yes if orange(p)) > 300 and sum(1 for p in yes if min(p) > 230) < 800
+    # The frame is a bitmap nine-slice (dialog_IC.dds): stretched instead (old path) its border is far thicker than
+    # the original's, so the thin border above is the slicing, checked against the clone.
+    with tempfile.TemporaryDirectory() as tmp:
+        _, st = _shot_env({"HW_NO_SCALE9_BITMAP": "1"}, *_OPTIONS, seq, "--save-file", Path(tmp) / "p.json",
+                          size="1280x720")
+    xs = [x for x in range(150, 450) if orange(st[300 * 1280 + x])]
+    assert len(xs) >= 6, xs
+
+
+def _synthetic_filter_swf(path):
+    # A minimal uncompressed SWF (FWS 10, 900 x 400 px): one 50 px square (200, 60, 60) placed 18 times.
+    # Row 1 (y 100): reference, bevel (inner), gradient glow, gradient bevel (inner, blue / clear / yellow), convolution (x2 centre tap),
+    # colour matrix (R <-> B), inner glow (yellow), knockout drop shadow, inner drop shadow.
+    # Row 2 (y 300): over a green (40, 200, 120) field, blend modes 3 multiply, 4 screen, 5 lighten, 6 darken,
+    # 7 difference, 8 add, 9 subtract, 13 overlay, 14 hardlight.
+    import struct
+
+    class Bits:
+        def __init__(self):
+            self.b = []
+
+        def ub(self, v, n):
+            self.b += [(v >> (n - 1 - i)) & 1 for i in range(n)]
+
+        def sb(self, v, n):
+            self.ub(v & ((1 << n) - 1), n)
+
+        def bytes(self):
+            b = self.b + [0] * (-len(self.b) % 8)
+            return bytes(int("".join(map(str, b[i:i + 8])), 2) for i in range(0, len(b), 8))
+
+    def nbits(*vals):
+        return max(max(abs(v) for v in vals).bit_length() + 1, 2)
+
+    def rect(x0, x1, y0, y1):
+        w = Bits(); n = nbits(x0, x1, y0, y1); w.ub(n, 5)
+        for v in (x0, x1, y0, y1): w.sb(v, n)
+        return w.bytes()
+
+    def matrix(tx, ty):
+        w = Bits(); w.ub(0, 1); w.ub(0, 1); n = nbits(tx, ty); w.ub(n, 5); w.sb(tx, n); w.sb(ty, n)
+        return w.bytes()
+
+    def tag(code, body):
+        return struct.pack("<HI", (code << 6) | 0x3F, len(body)) + body
+
+    def square(cid, half, rgb):
+        body = struct.pack("<H", cid) + rect(-half, half, -half, half) + bytes([1, 0, *rgb, 0])  # 1 solid fill, 0 lines
+        w = Bits(); w.ub(1, 4); w.ub(0, 4)  # NumFillBits 1, NumLineBits 0
+        w.ub(0, 1); w.ub(0b00101, 5)  # style change: fill style 1 + move to
+        n = nbits(half); w.ub(n, 5); w.sb(-half, n); w.sb(-half, n); w.ub(1, 1)
+        for dx, dy in ((2 * half, 0), (0, 2 * half), (-2 * half, 0), (0, -2 * half)):
+            m = nbits(dx, dy); w.ub(1, 1); w.ub(1, 1); w.ub(m - 2, 4); w.ub(1, 1); w.sb(dx, m); w.sb(dy, m)
+        w.ub(0, 6)  # end of shape
+        return tag(2, body + w.bytes())
+
+    fx = lambda v: struct.pack("<i", int(round(v * 65536)))
+    fx8 = lambda v: struct.pack("<h", int(round(v * 256)))
+    flt = lambda v: struct.pack("<f", v)
+    rgba = lambda r, g, b, a=255: bytes([r, g, b, a])
+    angle = 0.7853981
+    filters = [
+        [],
+        [bytes([3]) + rgba(0, 0, 0) + rgba(255, 255, 255) + fx(4) + fx(4) + fx(angle) + fx(4) + fx8(1) + bytes([0x80 | 0x20 | 1])],
+        [bytes([4, 2]) + rgba(0, 255, 0, 0) + rgba(0, 255, 0) + bytes([0, 255]) + fx(12) + fx(12) + fx(0) + fx(0) + fx8(2) + bytes([0x20 | 1])],
+        [bytes([7, 3]) + rgba(0, 0, 255) + rgba(0, 0, 0, 0) + rgba(255, 255, 0) + bytes([0, 128, 255]) + fx(4) + fx(4) + fx(angle) + fx(4)
+         + fx8(1) + bytes([0x80 | 0x20 | 1])],
+        [bytes([5, 3, 3]) + flt(1) + flt(0) + b"".join(flt(v) for v in (0, 0, 0, 0, 2, 0, 0, 0, 0)) + rgba(0, 0, 0, 0) + bytes([0x03])],
+        [bytes([6]) + b"".join(flt(v) for v in (0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0))],
+        [bytes([2]) + rgba(255, 255, 0) + fx(12) + fx(12) + fx8(2) + bytes([0x80 | 0x20 | 1])],
+        [bytes([0]) + rgba(0, 0, 0) + fx(6) + fx(6) + fx(angle) + fx(10) + fx8(1) + bytes([0x40 | 0x20 | 1])],
+        [bytes([0]) + rgba(0, 0, 0) + fx(4) + fx(4) + fx(angle) + fx(8) + fx8(1) + bytes([0x80 | 0x20 | 1])],
+    ]
+    tags = tag(9, bytes([255, 255, 255])) + square(1, 500, (200, 60, 60)) + square(2, 9000, (40, 200, 120))
+    depth = 1
+    tags += tag(26, bytes([0x06]) + struct.pack("<HH", depth, 2) + matrix(9000, 6000))  # field: covers the stage
+    for i, fl in enumerate(filters):
+        depth += 1
+        body = bytes([0x06, 0x01 if fl else 0]) + struct.pack("<HH", depth, 1) + matrix((50 + 100 * i) * 20, 100 * 20)
+        if fl: body += bytes([len(fl)]) + b"".join(fl)
+        tags += tag(70, body)
+    for i, mode in enumerate((3, 4, 5, 6, 7, 8, 9, 13, 14)):
+        depth += 1
+        tags += tag(70, bytes([0x06, 0x02]) + struct.pack("<HH", depth, 1) + matrix((50 + 100 * i) * 20, 300 * 20) + bytes([mode]))
+    tags += tag(1, b"") + struct.pack("<H", 0)
+    head = rect(0, 900 * 20, 0, 400 * 20) + struct.pack("<HH", 24 << 8, 1)
+    data = b"FWS" + bytes([10]) + struct.pack("<I", 8 + len(head) + len(tags)) + head + tags
+    Path(path).write_bytes(data)
+
+
+def test_ui_all_swf_filters_and_blends():
+    # Every SWF filter type and backdrop blend mode on a synthetic movie (the 1.70 movies place only drop shadows and
+    # one overlay star, see --sgfx-check / test_ui_backdrop_blend_modes). Expected colours are Flash's formulas.
+    with tempfile.TemporaryDirectory() as tmp:
+        swf = Path(tmp) / "filters.swf"
+        _synthetic_filter_swf(swf)
+        out, px = shot("--ui", "movie", "--movie", swf, "--movie-advance", "2", size="900x400")
+    assert "ui filters drawn: 8" in out or re.search(r"ui filters drawn: (\d+)", out), out[-800:]
+    assert int(re.search(r"ui filters drawn: (\d+)", out).group(1)) >= 8, out[-800:]
+    assert int(re.search(r"ui backdrop blends drawn: (\d+)", out).group(1)) >= 8, out[-800:]
+    at = lambda x, y: px[y * 900 + x]
+    near = lambda p, q, tol=28: all(abs(a - b) <= tol for a, b in zip(p, q))
+    cx = lambda i: 50 + 100 * i
+    ref = at(cx(0), 100)
+    assert near(ref, (200, 60, 60), 6), ref
+    lum = lambda p: sum(p) / 3
+    # 1 bevel (inner, lit from the top left): top-left inner edge lighter, bottom-right inner edge darker, centre kept.
+    assert lum(at(cx(1) - 22, 78)) > lum(ref) + 30 and lum(at(cx(1) + 22, 122)) < lum(ref) - 30, (at(cx(1) - 22, 78), at(cx(1) + 22, 122))
+    assert near(at(cx(1), 100), ref, 10)
+    # 2 gradient glow (transparent -> green): green just outside the square, square unchanged.
+    g = at(cx(2) + 30, 100)
+    assert g[1] > g[0] + 60 and g[1] > g[2] + 60, g
+    assert near(at(cx(2), 100), ref, 10)
+    # 3 gradient bevel (blue / clear / yellow, inner; the bevel value maps through the gradient): the top-left inner
+    # edge (highlight side, ratio > 128) turns yellow, the bottom-right (shadow side, < 128) blue, the centre (128,
+    # clear) is kept.
+    hl, sd = at(cx(3) - 24, 77), at(cx(3) + 24, 123)
+    assert hl[1] > ref[1] + 60 and hl[2] < 100, hl
+    assert sd[2] > ref[2] + 60 and sd[0] < ref[0] - 40, sd
+    assert near(at(cx(3), 100), ref, 10)
+    # 4 convolution, centre tap 2: colours doubled (clamped).
+    assert near(at(cx(4), 100), (255, 120, 120)), at(cx(4), 100)
+    # 5 colour matrix swapping red and blue.
+    assert near(at(cx(5), 100), (60, 60, 200)), at(cx(5), 100)
+    # 6 inner glow (yellow): yellowish just inside the edge, centre unchanged.
+    e = at(cx(6) - 23, 100)
+    assert e[1] > ref[1] + 60, e
+    assert near(at(cx(6), 100), ref, 12)
+    # 7 knockout drop shadow: the square itself gone (background), its shadow to the bottom right.
+    bg = at(5, 5)
+    assert near(at(cx(7) - 15, 85), bg, 12) and lum(at(cx(7) + 28, 128)) < lum(bg) - 60, (at(cx(7) - 15, 85), at(cx(7) + 28, 128), bg)
+    # 8 inner drop shadow: dark inside the top-left edges (the outside shifted to the bottom right), centre kept.
+    assert lum(at(cx(8) - 22, 80)) < lum(ref) - 25 and near(at(cx(8) + 15, 115), ref, 15), (at(cx(8) - 22, 80), at(cx(8) + 15, 115))
+    # Row 2: blend modes of (200, 60, 60) over (40, 200, 120).
+    expect = [(31, 47, 28), (209, 213, 152), (200, 200, 120), (40, 60, 60), (160, 140, 60), (240, 255, 180), (0, 140, 60),
+              (63, 171, 56), (162, 94, 56)]
+    assert near(at(450, 220), (40, 200, 120), 6), at(450, 220)  # the field between squares
+    for i, want in enumerate(expect):
+        got = at(cx(i), 300)
+        assert near(got, want, 20), (("multiply", "screen", "lighten", "darken", "difference", "add", "subtract", "overlay",
+                                      "hardlight")[i], got, want)
+
+
+def test_ui_backdrop_blend_modes():
+    # SWF blend modes that need the backdrop (multiply / screen / overlay ...) go through the Direct2D Blend effect.
+    # multiplay_true's rarity star (tu2.center1.rareA.star2) uses overlay (13): it must be composited and must differ
+    # from the same frame drawn source-over (HW_NO_BLEND).
+    args = ("--ui", "movie", "--movie", "UI_main.bres#multiplay_true.sgfx", "--movie-show", "tu2", "--movie-call",
+            "tu2.gotoAndPlay('start')", "--movie-call", "tu2.center1.rareA.gotoAndStop(2)", "--movie-advance", "60")
+    out, on = shot(*args, size="1280x720")
+    assert "ui backdrop blends drawn: 1" in out, out[-400:]
+    import os
+    os.environ["HW_NO_BLEND"] = "1"
+    try:
+        out2, off = shot(*args, size="1280x720")
+    finally:
+        del os.environ["HW_NO_BLEND"]
+    assert "ui backdrop blends drawn: 0" in out2
+    changed = sum(1 for i in range(len(on)) if max(abs(a - b) for a, b in zip(on[i], off[i])) > 16)
+    assert changed > 200, changed
+
+
+def _result_fixture(tmp):
+    f = Path(tmp) / "result.json"
+    f.write_text('{"winner": "White", "team": "White", "fighters": [{"name": "Player", "team": "White", "level": 3, '
+                 '"kills": 7, "deaths": 2, "towers": 1, "player": true}, {"name": "Ryo.", "team": "Black", "level": 2, '
+                 '"kills": 2, "deaths": 7, "towers": 0, "player": false}]}', encoding="utf-8")
+    return f
+
+
+def test_ui_result_screen_from_match_result():
+    # UI_menu2/result.sgfx from Game::ResultJson. Opens on Total (r0init -> a0 / result1, as the clone), fed by the
+    # 16-number setResultInfoTotal (docs/NATIVE_UI_REQUESTS_1_5.md section 3); its "rank / n" uses every participant.
+    # Each page lands on its own label (a goto inside a script runs the target frame's actions after the script,
+    # so the label frame's stop() holds). Scoreboard (screen mode 2, result2): rows by the movie's own
+    # duplicateMovieClip, 146 external images; Enter closes it.
+    import os
+    with tempfile.TemporaryDirectory() as tmp:
+        f = _result_fixture(tmp)
+        out, _ = shot("--ui", "result", "--result-file", f, "--movie-advance", "150", "--movie-get", "_currentframe",
+                      "--movie-get", "result1", "--movie-get", "result1_2", size="640x360")
+        assert "result call r0init()" in out and "movie get _currentframe = 50" in out, out[-1500:]
+        assert "movie get result1 = _level0.result1" in out and "movie get result1_2 = undefined" in out, out[-800:]
+        assert "result call setPlayerNum(2)" in out, out[-1500:]
+        assert re.search(r"result call setResultInfoTotal\(0, 0, 0, 0, 7, 2, 2, 2, 2, 2, 1, 1, 0, 3, ", out), out[-1500:]
+        os.environ["HW_RESULT_MODE"] = "2"
+        try:
+            out, _ = shot("--ui", "result", "--result-file", f, "--movie-advance", "150", "--movie-input", "enter,wait:5",
+                      "--movie-get", "result2.plate.PStatus_title.player0.PStatus_list2.text", "--movie-get",
+                      "result2.plate.PStatus_title.player0.PStatus_list5.text", "--movie-get",
+                          "result2.plate.PStatus_title.player15.PStatus_list2.text", size="640x360")
+        finally:
+            del os.environ["HW_RESULT_MODE"]
+    assert "146 atlases" in out and "as2 0 errors" in out, out[-600:]
+    assert "player0.PStatus_list2.text = Player" in out and "player0.PStatus_list5.text = 7" in out, out[-600:]
+    assert "player15.PStatus_list2.text = Ryo." in out and "result win (White)" in out and "result closed" in out
+
+
+def test_ui_end_to_end_skirmish_flow():
+    # Windowed, original screens only: title -> Main Menu -> Play -> Single Player -> Skirmish -> Normal -> 7th
+    # stage -> local match (child process, simulated 900 s) -> original result screen (child) -> back to the stage
+    # list. Screenshots of the result and the returned menu are written.
+    keys = ("wait:45,enter,wait:90,enter,wait:60,down,wait:10,enter,wait:60,down,wait:10,enter,wait:60,right,wait:10,"
+            "enter,wait:60,down,wait:10,enter,wait:60,right,wait:10,enter")  # Right, Enter: No to the tutorial prompt
+    with tempfile.TemporaryDirectory(dir=ROOT / "work") as tmp:
+        rel = Path(tmp).relative_to(ROOT).as_posix()
+        r = subprocess.run([str(EXE), "--ui", "flow", "--size", "640x360", "--movie-input", keys, "--flow-match-args",
+                            f"--countdown 0 --test-match 900 --size 160x120 --screenshot {rel}/match.bmp",
+                            "--flow-result-args", f"--movie-advance 150 --movie-input enter,wait:5 --size 640x360 "
+                            f"--screenshot {rel}/result.bmp", "--flow-return-shot", f"{rel}/return.bmp"],
+                           capture_output=True, text=True, timeout=900, cwd=ROOT)
+        out = r.stdout
+        assert r.returncode == 0, out[-1500:] + r.stderr
+        for name in ("match.bmp", "result.bmp", "return.bmp"):
+            assert (Path(tmp) / name).stat().st_size > 1000, name
+        from PIL import Image
+        ret = list(Image.open(Path(tmp) / "return.bmp").convert("RGB").resize((1280, 720)).getdata())
+    # Against the original's own run (Happy Clone, 2026-11-02, v3_return.png: Snowman played, back on the list):
+    # the stage list is back with the cursor reset to the first stage (Rainbow), button labels and highlight alike.
+    tail = out[out.index("ui back to commenu"):]
+    assert re.search(r"^ui select commenu stage 0 sligA", tail, re.M), tail[:800]
+    clone = _clone_px("v3_return.png")
+    for x, y in ((236, 206), (553, 206), (236, 507), (553, 447)):  # Rainbow (selected), Snowman, Ketchup, Big Bird
+        box = (x - 130, y - 20, x + 130, y + 20)
+        score = _iou(_white_mask(ret, box), _white_mask(clone, box))
+        assert score > 0.15, ((x, y), score)
+    lit = lambda px: sum(1 for yy in range(214, 226) for xx in range(110, 380)
+                         if px[yy * 1280 + xx][0] > 200 and 80 < px[yy * 1280 + xx][1] < 170 and px[yy * 1280 + xx][2] < 80)
+    assert lit(ret) > 300 and lit(clone) > 300, (lit(ret), lit(clone))  # orange selection bar under Rainbow
+    # The backdrop is the played stage's theme scene (Snowman sligB -> lightB), as the clone's: the strips beside the
+    # stage panel match closely (measured about 6-10 mean abs error at 1280x720; the castle scene is far off).
+    assert "menu backdrop: UI_menu_bg scene 2 (lightB)" in tail, tail[:1500]
+    side = lambda px, x0, x1: sum(abs(px[y * 1280 + x][k] - clone[y * 1280 + x][k]) for y in range(100, 580, 4)
+                                  for x in range(x0, x1, 2) for k in range(3)) / (120 * ((x1 - x0) // 2) * 3)
+    assert side(ret, 0, 60) < 20 and side(ret, 1225, 1279) < 20, (side(ret, 0, 60), side(ret, 1225, 1279))
+    assert "--allies 14 --opponents 15" in out, out[-2000:]  # 15 a side, as the clone's skirmish
+    assert re.findall(r"^ui open (\w+)", out, re.M) == ["title", "mainWif", "gamePlay", "singlemode", "comlevel",
+                                                        "commenu"], out[-2000:]
+    assert "ui launch skirmish sligB" in out and "ui match ended (exit 0)" in out, out[-1500:]
+    assert "result written:" in out and "result call r0init()" in out and "result closed" in out, out[-1500:]
+    assert "ui result screen ended (exit 0)" in out and "ui back to commenu" in out, out[-1500:]
+    # Input regression: the scripted keys play once (the live window's driver only), so returning from the result
+    # screen does not relaunch the stage (it did when the script was also replayed at startup).
+    assert out.count("ui launch skirmish") == 1 and out.count("ui back to commenu") == 1, out[-2500:]
+    assert "ui returned screenshot" in out, out[-1500:]
+
+
+def test_ui_controller_contract():
+    # Native menu-controller bridge (src/runtime/ui_controller.*) against a mock movie: setupMenu / setupTitle /
+    # setupStageSelect / setupTagSelect, button/list/help calls, the title-string branch and the SceneModeState
+    # 2000.0 sentinel + five-case table (recovered by Codex, docs/UI_CONTROLLER_RECOVERY.md; corrections in
+    # docs/UI_REBUILD.md). Checks call order, GFx value types, values and state writes.
+    r = run("--test-ui-controller")
+    assert r.returncode == 0 and "FAIL" not in r.stdout, r.stdout + r.stderr
+    m = re.search(r"ui-controller: (\d+)/(\d+) checks pass", r.stdout)
+    assert m and m.group(1) == m.group(2) and int(m.group(2)) >= 30, r.stdout
+
+
+def main():
+    failures = 0
+    for name, fn in [(k, v) for k, v in globals().items() if k.startswith("test_")]:
+        try:
+            fn()
+            print(f"PASS {name}")
+        except Exception as e:  # report all tests
+            failures += 1
+            print(f"FAIL {name}: {type(e).__name__}: {e}")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

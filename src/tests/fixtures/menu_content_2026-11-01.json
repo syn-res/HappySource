@@ -1,0 +1,11 @@
+{
+  "snapshot": "2026-11-01 local test fixture (offline; not live service content)",
+  "news": {
+    "text": "Local test news: offline build, no live service connected.",
+    "seconds": 20
+  },
+  "kanban": {
+    "text": "Local test notice",
+    "type": 0
+  }
+}

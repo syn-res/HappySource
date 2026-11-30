@@ -1,0 +1,47 @@
+# HappySource: allowlist. Only the rebuild's own source, docs, coordination notes and research scripts are tracked.
+# Original game files (Data/, HappyWars.exe, launcher, Steam DLLs, the unpacked executable), build output, images,
+# recordings and logs stay local.
+/*
+!/.gitignore
+!/README.md
+!/src/
+!/tools/
+!/tests/
+!/docs/
+!/bfbr_decode.py
+
+# research areas: scripts and written reports only
+!/work/
+/work/**
+!/work/**/
+!/work/**/*.py
+!/work/**/*.ps1
+!/work/**/*.cmd
+!/work/**/*.c
+!/work/**/*.h
+!/work/**/*.cpp
+/work/codex/unpack/deps/
+
+# never
+**/__pycache__/
+*.pyc
+*.exe
+*.dll
+*.pe
+*.bin
+*.bres
+*.bmp
+*.png
+*.jpg
+*.dds
+*.mp4
+*.log
+# third-party code and copies of other projects
+**/node_modules/
+**/third_party/
+/work/**/deps/
+/work/codex/native_tool_review/sources/
+/work/codex/*/sources/
+# agent-facing and note files stay local: instructions, goals, coordination logs, research notes, markdown docs
+*.md
+!/README.md
